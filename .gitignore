@@ -1,0 +1,8 @@
+/target
+*.gguf
+*.dorycart
+*.dorylora
+*.safetensors
+*.pt
+*.tmp
+.DS_Store

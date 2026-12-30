@@ -1,0 +1,19 @@
+[package]
+name = "dory-metal"
+version = "0.1.0"
+edition = "2021"
+description = "Hand-fused Rust + Metal 4 inference & native fast-weight cartridge engine for SimeronAI/Marlin-4B-Dory (Looped K=1..4 + 23 Householder-3 Gated DeltaProduct + 6 NoPE GQA + M-1c LoRA hard bypass + .dorycart v1)"
+license = "MIT"
+
+[dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
