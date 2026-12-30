@@ -11,8 +11,12 @@
 //!   - Native `.dorycart` v1 (0-KV, 0-conv BF16 fast-weight cartridges)
 
 use crate::cartridge::{
-    bf16_to_f32, f32_to_bf16_rne, parse_hex32, CartridgeMeta, DoryCartridge, DoryLora,
-    CART_FLAG_HAS_LORA,
+    bf16_to_f32, f32_to_bf16_rne, parse_hex32, CartridgeMeta, DoryCartridge, DoryLora, DorySession,
+    SessionMeta, CART_FLAG_HAS_LORA,
+};
+use crate::draft::{
+    DoryDraftWeights, DraftWeightOffs, DRAFT_BLOCK_LEN, DRAFT_CTX_CAP, DRAFT_DIM, DRAFT_FF,
+    DRAFT_HD, DRAFT_LAYERS, DRAFT_NKV, DRAFT_NQ, DRAFT_SLOTS,
 };
 use crate::gguf::{Gguf, Tensor, Value, T_BF16, T_Q4_K, T_Q8_0};
 use crate::metal::{try_wait_ok, Buf, Enc, Gpu, Pso};
@@ -41,6 +45,7 @@ pub const GDP_V_CH: usize = 9216;
 pub const GDP_K_CH: usize = 1536;
 pub const GDP_Q_CH: usize = 512;
 pub const GDP_CH: usize = 11264;
+pub const GDP_PEND_STRIDE: usize = 11136; // 9216 (v) + 1536 (k) + 96 (decay) + 288 (beta)
 pub const GDP_SLOT_ELEMS: usize = GDP_HV * GDP_VHD * GDP_KHD; // 196,608 floats (768 KiB FP32 / 384 KiB BF16)
 
 pub const ATTN_NQ: usize = 24;
@@ -50,6 +55,7 @@ pub const ATTN_KV_STRIDE: usize = ATTN_NKV * ATTN_HD; // 1024 halfs/pos
 pub const SPLITS: usize = 16;
 
 pub const MAX_BATCH: usize = 256;
+pub const MAX_VERIFY_M: usize = 16;
 pub const MAX_GDP_SLOTS: usize = 56; // 12 + 11*4
 pub const MAX_ATTN_SLOTS: usize = 15; // 3 + 3*4
 
@@ -83,7 +89,17 @@ struct GdpConvArgs {
     slot_idx: u32, m_tokens: u32,
 }
 #[repr(C)]
-struct GdpRecArgs { conv_out_off: u32, decay_off: u32, beta_off: u32, out_off: u32, slot_idx: u32, m_tokens: u32 }
+struct GdpConvSpecArgs {
+    v_off: u32, k_off: u32, q_off: u32, a_off: u32, b_off: u32,
+    conv_out_off: u32, decay_off: u32, beta_off: u32,
+    conv_w_off: u32, dt_off: u32, alog_off: u32,
+    slot_idx: u32, m_tokens: u32, replay_n: u32, save_snaps: u32, read_bank: u32, write_bank: u32,
+}
+#[repr(C)]
+struct GdpRecArgs {
+    conv_out_off: u32, decay_off: u32, beta_off: u32, out_off: u32,
+    slot_idx: u32, m_tokens: u32, replay_n: u32, save_snaps: u32, read_bank: u32,
+}
 #[repr(C)]
 struct GdpOutNormArgs { out_off: u32, z_off: u32, y_off: u32, y_h_off: u32, w_off: u32, eps: f32 }
 #[repr(C)]
@@ -91,7 +107,7 @@ struct KvStoreArgs { k_off: u32, v_off: u32, kv_off_lo: u32, kv_off_hi: u32, kv_
 #[repr(C)]
 struct SdpaArgs { q_off: u32, out_off: u32, out_h_off: u32, kv_off_lo: u32, kv_off_hi: u32, kv_cap: u32, pos0: u32, scale: f32 }
 #[repr(C)]
-struct SdpaSplitArgs { q_off: u32, part_off: u32, out_off: u32, kv_off_lo: u32, kv_off_hi: u32, kv_cap: u32, k_end: u32, scale: f32 }
+struct SdpaSplitArgs { q_off: u32, part_off: u32, out_off: u32, out_h_off: u32, kv_off_lo: u32, kv_off_hi: u32, kv_cap: u32, pos0: u32, scale: f32 }
 #[repr(C)]
 struct SeamEntryArgs {
     state_off: u32, input_h_off: u32, entry_off: u32, entry_h_off: u32, x_off: u32,
@@ -106,6 +122,94 @@ struct LoopExitArgs {
 }
 #[repr(C)]
 struct ArgmaxArgs { val_off: u32, idx_off: u32 }
+#[repr(C)]
+struct ArgmaxRowsArgs { val_off: u32, idx_off: u32, out_tok_off: u32 }
+#[repr(C)]
+struct TapCapArgs { src_off: u32, dst_off: u32, tap_idx: u32 }
+#[repr(C)]
+struct DraftGemvArgs {
+    w_off: u32, in_off: u32, out_off: u32, out_h_off: u32,
+    rows: u32, cols: u32, m_tokens: u32, add_to_out: u32, in_from_a: u32, to_main_a: u32,
+}
+#[repr(C)]
+struct DraftNormArgs { in_off: u32, out_off: u32, w_off: u32, dim: u32, eps: f32 }
+#[repr(C)]
+struct DraftBlkArgs { anc_off: u32, mask_off: u32, out_off: u32 }
+#[repr(C)]
+struct DraftRingArgs { src_off: u32, dst_base: u32, write_head: u32, cap: u32, dim: u32 }
+#[repr(C)]
+struct DraftSwigluArgs { gate_off: u32, up_off: u32, n_total: u32 }
+#[repr(C)]
+struct DraftSdpaArgs {
+    q_off: u32, blk_k_off: u32, blk_v_off: u32, ctx_k_base: u32, ctx_v_base: u32, out_off: u32,
+    ctx_head: u32, ctx_len: u32, ctx_cap: u32,
+}
+
+struct DraftScratch {
+    taps_tmp: u32,   // MAX_BATCH * 4 * H
+    ctx_h_tmp: u32,  // 16 * DRAFT_DIM
+    ctx_kv_tmp: u32, // 16 * (DRAFT_NKV * DRAFT_HD)
+    ctx_k: [u32; DRAFT_LAYERS], // DRAFT_CTX_CAP * (DRAFT_NKV * DRAFT_HD)
+    ctx_v: [u32; DRAFT_LAYERS],
+    anc_h: u32,      // DRAFT_DIM
+    x_blk: u32,      // DRAFT_BLOCK_LEN * DRAFT_DIM
+    h_blk: u32,      // DRAFT_BLOCK_LEN * DRAFT_DIM
+    q_blk: u32,      // DRAFT_BLOCK_LEN * DRAFT_DIM
+    k_blk: u32,      // DRAFT_BLOCK_LEN * (DRAFT_NKV * DRAFT_HD)
+    v_blk: u32,      // DRAFT_BLOCK_LEN * (DRAFT_NKV * DRAFT_HD)
+    attn_out: u32,   // DRAFT_BLOCK_LEN * DRAFT_DIM
+    ff_gate: u32,    // DRAFT_BLOCK_LEN * DRAFT_FF
+    ff_up: u32,      // DRAFT_BLOCK_LEN * DRAFT_FF
+    total_floats: usize,
+}
+
+impl DraftScratch {
+    fn new() -> Self {
+        let mut p = 0u32;
+        let mut alloc = |n: usize| -> u32 {
+            p = (p + 15) & !15;
+            let o = p;
+            p += n as u32;
+            o
+        };
+        let kv_dim = DRAFT_NKV * DRAFT_HD;
+        let s = DraftScratch {
+            taps_tmp: alloc(MAX_BATCH * 4 * H),
+            ctx_h_tmp: alloc(16 * DRAFT_DIM),
+            ctx_kv_tmp: alloc(16 * kv_dim),
+            ctx_k: [alloc(DRAFT_CTX_CAP * kv_dim), alloc(DRAFT_CTX_CAP * kv_dim)],
+            ctx_v: [alloc(DRAFT_CTX_CAP * kv_dim), alloc(DRAFT_CTX_CAP * kv_dim)],
+            anc_h: alloc(DRAFT_DIM),
+            x_blk: alloc(DRAFT_BLOCK_LEN * DRAFT_DIM),
+            h_blk: alloc(DRAFT_BLOCK_LEN * DRAFT_DIM),
+            q_blk: alloc(DRAFT_BLOCK_LEN * DRAFT_DIM),
+            k_blk: alloc(DRAFT_BLOCK_LEN * kv_dim),
+            v_blk: alloc(DRAFT_BLOCK_LEN * kv_dim),
+            attn_out: alloc(DRAFT_BLOCK_LEN * DRAFT_DIM),
+            ff_gate: alloc(DRAFT_BLOCK_LEN * DRAFT_FF),
+            ff_up: alloc(DRAFT_BLOCK_LEN * DRAFT_FF),
+            total_floats: 0,
+        };
+        DraftScratch { total_floats: p as usize + 64, ..s }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogitMode {
+    None,
+    LastOnly,
+    LastArgmax,
+    AllRows { gpu_argmax: bool },
+}
+
+/// Exact transactional state snapshot for active GDP + conv slots (Step 1 oracle).
+pub struct DoryStateSnapshot {
+    pub pos: usize,
+    pub num_loops: usize,
+    pub dense_slots: Vec<usize>,
+    pub gdp_ssm: Vec<f32>,
+    pub gdp_conv: Vec<f32>,
+}
 
 #[derive(Clone, Copy)]
 struct WRef {
@@ -262,11 +366,11 @@ impl ScratchLayout {
             attn_v: alloc(b * ATTN_NKV * ATTN_HD),
             attn_out: alloc(b * ATTN_NQ * ATTN_HD),
             attn_out_h: alloc((b * ATTN_NQ * ATTN_HD + 1) / 2),
-            attn_part: alloc(ATTN_NQ * SPLITS * (ATTN_HD + 4)), // 132 floats = 528 B (16B float4 aligned!)
+            attn_part: alloc(MAX_VERIFY_M * ATTN_NQ * SPLITS * (ATTN_HD + 4)), // 16 * 24 * 16 * 132 floats = 3.09 MiB!
             lora_tmp: alloc(b * 128), // 4 concurrent LoRA projections (q, k, v, b) x up to rank 32!
             proj_entry: alloc(b * H),
-            argmax_val: alloc(256),
-            argmax_idx: alloc(256),
+            argmax_val: alloc(MAX_VERIFY_M * 256),
+            argmax_idx: alloc(MAX_VERIFY_M * 256),
             total_floats: 0,
         };
         ScratchLayout { total_floats: p as usize + 64, ..s }
@@ -276,6 +380,7 @@ impl ScratchLayout {
 struct Psos {
     embed: Pso,
     gemv_m: [Pso; 4],
+    lm_gemv_m: [Pso; 4],
     gemv_fast_nr1: Pso,
     gemv_fast_nr2: Pso,
     gemv_fast_nr4: Pso,
@@ -313,12 +418,18 @@ struct Psos {
     q8_lm_nr4: Pso,
     argmax_s1: Pso,
     argmax_s2: Pso,
+    argmax_rows_s1: Pso,
+    argmax_rows_s2: Pso,
     gemm16_bf16: Pso,
     gemm16_q8: Pso,
     gemm16_q4k: Pso,
     gemm64_bf16: Pso,
     gemm64_q8: Pso,
     gemm64_q4k: Pso,
+    lm_mt16_bf16: Pso,
+    lm_mt16_q8: Pso,
+    lm_mt16_q6k: Pso,
+    lm_mt16_q4k: Pso,
     rmsnorm_mod: Pso,
     scale_vec: Pso,
     res_gate: Pso,
@@ -329,6 +440,7 @@ struct Psos {
     gdp_conv_m1: Pso,
     gdp_conv_prefill: Pso,
     gdp_conv_save: Pso,
+    gdp_conv_spec: Pso,
     gdp_rec: Pso,
     gdp_out_norm: Pso,
     kv_store: Pso,
@@ -337,6 +449,13 @@ struct Psos {
     sdpa_reduce: Pso,
     seam_entry: Pso,
     loop_exit: Pso,
+    tap_capture: Pso,
+    draft_gemv: Pso,
+    draft_rmsnorm: Pso,
+    draft_build_blk: Pso,
+    draft_ring_append: Pso,
+    draft_swiglu: Pso,
+    draft_sdpa: Pso,
 }
 
 fn read_bf16_vec(g: &Gguf, name: &str, exp_elems: usize) -> Vec<f32> {
@@ -396,7 +515,19 @@ pub struct DoryEngine {
     cond_buf: Buf,
     gdp_conv_buf: Buf,
     gdp_ssm_buf: Buf,
+    gdp_pend_buf: Buf,
+    gdp_raw_pend_buf: Buf,
+    spec_bufs_allocated: bool,
     lora_buf: Buf,
+    draft_a_buf: Buf,
+    draft_w_buf: Buf,
+    draft_p_buf: Buf,
+    dsc: DraftScratch,
+    draft_offs: Option<DraftWeightOffs>,
+    pub draft_loaded: bool,
+    draft_ctx_head: usize,
+    draft_ctx_len: usize,
+    draft_pending_taps: usize,
     sc: ScratchLayout,
 
     embed: WRef,
@@ -434,6 +565,9 @@ pub struct DoryEngine {
     pub kv_cap: usize,
     pub pos: usize,
     pub active_loops: usize,
+    pending_replay_n: usize,
+    pending_bank: usize,
+    pending_loops: usize,
 
     // MUST remain LAST field so mmap stays alive until after `w_buf` & `gpu` drop!
     pub gguf: Gguf,
@@ -481,6 +615,7 @@ impl DoryEngine {
         let kernel_names = [
             "k_dory_embed",
             "k_dory_gemv_m1", "k_dory_gemv_m2", "k_dory_gemv_m3", "k_dory_gemv_m4",
+            "k_dory_lm_gemv_m1", "k_dory_lm_gemv_m2", "k_dory_lm_gemv_m3", "k_dory_lm_gemv_m4",
             "k_dory_gemv_fast_nr1", "k_dory_gemv_fast_nr2", "k_dory_gemv_fast_nr4", "k_dory_up256_add_m1",
             "k_dory_lm_gemv_fast_nr2", "k_dory_lm_gemv_fast_nr4",
             "k_q4k_nr4_plain", "k_q4k_nr1_agate", "k_q4k_nr4_res", "k_q4k_nr4_relu2", "k_q4k_nr4_kv", "k_q4k_nr4_conv", "k_q4k_lm_nr4",
@@ -489,15 +624,19 @@ impl DoryEngine {
             "k_bf16_nr2_plain", "k_bf16_nr2_res", "k_bf16_nr2_relu2", "k_bf16_nr2_conv",
             "k_bf16_nr1_decay", "k_bf16_nr1_beta", "k_bf16_lm_nr2", "k_q6k_lm_nr2", "k_q8_lm_nr4",
             "k_dory_argmax_stage1", "k_dory_argmax_stage2",
+            "k_dory_argmax_rows_s1", "k_dory_argmax_rows_s2",
             "k_dory_gemm_mt16_bf16", "k_dory_gemm_mt16_q8_0", "k_dory_gemm_mt16_q4k",
             "k_dory_gemm_mt64_bf16", "k_dory_gemm_mt64_q8_0", "k_dory_gemm_mt64_q4k",
+            "k_dory_lm_mt16_bf16", "k_dory_lm_mt16_q8_0", "k_dory_lm_mt16_q6k", "k_dory_lm_mt16_q4k",
             "k_dory_rmsnorm_mod", "k_dory_scale_vec", "k_dory_res_gate", "k_dory_relu2",
             "k_dory_copy_f32",
             "k_dory_lora_down", "k_dory_lora_up_add",
-            "k_dory_gdp_conv_m1", "k_dory_gdp_conv_prefill", "k_dory_gdp_conv_save",
+            "k_dory_gdp_conv_m1", "k_dory_gdp_conv_prefill", "k_dory_gdp_conv_save", "k_dory_gdp_conv_spec",
             "k_dory_gdp_recurrence", "k_dory_gdp_out_norm",
             "k_dory_nope_kv_store", "k_dory_nope_sdpa", "k_dory_nope_sdpa_splitk", "k_dory_nope_sdpa_reduce",
             "k_dory_loop_seam_entry", "k_dory_loop_exit_update",
+            "k_dory_tap_capture", "k_dory_draft_gemv", "k_dory_draft_rmsnorm",
+            "k_dory_draft_build_blk", "k_dory_draft_ring_append", "k_dory_draft_swiglu", "k_dory_draft_sdpa",
         ];
         let gpu = Gpu::new(SHADER_SRC, &kernel_names);
         let psos = Psos {
@@ -507,6 +646,12 @@ impl DoryEngine {
                 gpu.pso("k_dory_gemv_m2"),
                 gpu.pso("k_dory_gemv_m3"),
                 gpu.pso("k_dory_gemv_m4"),
+            ],
+            lm_gemv_m: [
+                gpu.pso("k_dory_lm_gemv_m1"),
+                gpu.pso("k_dory_lm_gemv_m2"),
+                gpu.pso("k_dory_lm_gemv_m3"),
+                gpu.pso("k_dory_lm_gemv_m4"),
             ],
             gemv_fast_nr1: gpu.pso("k_dory_gemv_fast_nr1"),
             gemv_fast_nr2: gpu.pso("k_dory_gemv_fast_nr2"),
@@ -545,12 +690,18 @@ impl DoryEngine {
             q8_lm_nr4: gpu.pso("k_q8_lm_nr4"),
             argmax_s1: gpu.pso("k_dory_argmax_stage1"),
             argmax_s2: gpu.pso("k_dory_argmax_stage2"),
+            argmax_rows_s1: gpu.pso("k_dory_argmax_rows_s1"),
+            argmax_rows_s2: gpu.pso("k_dory_argmax_rows_s2"),
             gemm16_bf16: gpu.pso("k_dory_gemm_mt16_bf16"),
             gemm16_q8: gpu.pso("k_dory_gemm_mt16_q8_0"),
             gemm16_q4k: gpu.pso("k_dory_gemm_mt16_q4k"),
             gemm64_bf16: gpu.pso("k_dory_gemm_mt64_bf16"),
             gemm64_q8: gpu.pso("k_dory_gemm_mt64_q8_0"),
             gemm64_q4k: gpu.pso("k_dory_gemm_mt64_q4k"),
+            lm_mt16_bf16: gpu.pso("k_dory_lm_mt16_bf16"),
+            lm_mt16_q8: gpu.pso("k_dory_lm_mt16_q8_0"),
+            lm_mt16_q6k: gpu.pso("k_dory_lm_mt16_q6k"),
+            lm_mt16_q4k: gpu.pso("k_dory_lm_mt16_q4k"),
             rmsnorm_mod: gpu.pso("k_dory_rmsnorm_mod"),
             scale_vec: gpu.pso("k_dory_scale_vec"),
             res_gate: gpu.pso("k_dory_res_gate"),
@@ -561,6 +712,7 @@ impl DoryEngine {
             gdp_conv_m1: gpu.pso("k_dory_gdp_conv_m1"),
             gdp_conv_prefill: gpu.pso("k_dory_gdp_conv_prefill"),
             gdp_conv_save: gpu.pso("k_dory_gdp_conv_save"),
+            gdp_conv_spec: gpu.pso("k_dory_gdp_conv_spec"),
             gdp_rec: gpu.pso("k_dory_gdp_recurrence"),
             gdp_out_norm: gpu.pso("k_dory_gdp_out_norm"),
             kv_store: gpu.pso("k_dory_nope_kv_store"),
@@ -569,6 +721,13 @@ impl DoryEngine {
             sdpa_reduce: gpu.pso("k_dory_nope_sdpa_reduce"),
             seam_entry: gpu.pso("k_dory_loop_seam_entry"),
             loop_exit: gpu.pso("k_dory_loop_exit_update"),
+            tap_capture: gpu.pso("k_dory_tap_capture"),
+            draft_gemv: gpu.pso("k_dory_draft_gemv"),
+            draft_rmsnorm: gpu.pso("k_dory_draft_rmsnorm"),
+            draft_build_blk: gpu.pso("k_dory_draft_build_blk"),
+            draft_ring_append: gpu.pso("k_dory_draft_ring_append"),
+            draft_swiglu: gpu.pso("k_dory_draft_swiglu"),
+            draft_sdpa: gpu.pso("k_dory_draft_sdpa"),
         };
 
         // Pack small FP32 parameters into PB
@@ -795,13 +954,20 @@ impl DoryEngine {
         let a_buf = gpu.buffer(sc.total_floats * 4);
         let kv_cap = 2048usize; // Lazy geometric growth (ZERO --ctx cap!)
         let kv_buf = gpu.buffer(MAX_ATTN_SLOTS * 2 * kv_cap * ATTN_KV_STRIDE * 2);
-        let l_buf = gpu.buffer(VOCAB * 4);
+        let l_buf = gpu.buffer(MAX_VERIFY_M * VOCAB * 4); // 8 MiB: supports M=1..16 all-row verification!
         let toks_buf = gpu.buffer(MAX_BATCH * 4);
         let cond_buf = gpu.buffer_with(&cond_bytes);
         let gdp_conv_buf = gpu.buffer(MAX_GDP_SLOTS * 3 * GDP_CH * 4);
         let gdp_ssm_buf = gpu.buffer(MAX_GDP_SLOTS * GDP_SLOT_ELEMS * 4);
+        // Lazy-allocated on first speculative verify (-160 MiB when speculation is unused!)
+        let gdp_pend_buf = gpu.buffer(64);
+        let gdp_raw_pend_buf = gpu.buffer(64);
         let lora_bytes: &[u8] = unsafe { std::slice::from_raw_parts(lora_floats.as_ptr() as *const u8, lora_floats.len() * 4) };
         let lora_buf = gpu.buffer_with(lora_bytes);
+        let dsc = DraftScratch::new();
+        let draft_a_buf = gpu.buffer(64);
+        let draft_w_buf = gpu.buffer(64);
+        let draft_p_buf = gpu.buffer(64);
 
         // Pin ONLY fixed resident buffers (weights + scratch + GDP state; NEVER lazy KV!)
         gpu.set_resident(&[&w_buf, &pb_buf, &a_buf, &l_buf, &toks_buf, &cond_buf, &gdp_conv_buf, &gdp_ssm_buf, &lora_buf]);
@@ -812,29 +978,120 @@ impl DoryEngine {
         let mut eng = DoryEngine {
             embed, lm_head,
             gpu, psos,
-            w_buf, pb_buf, a_buf, kv_buf, l_buf, toks_buf, cond_buf, gdp_conv_buf, gdp_ssm_buf, lora_buf,
+            w_buf, pb_buf, a_buf, kv_buf, l_buf, toks_buf, cond_buf, gdp_conv_buf, gdp_ssm_buf,
+            gdp_pend_buf, gdp_raw_pend_buf, spec_bufs_allocated: false, lora_buf,
+            draft_a_buf, draft_w_buf, draft_p_buf, dsc, draft_offs: None, draft_loaded: false,
+            draft_ctx_head: 0, draft_ctx_len: 0, draft_pending_taps: 0,
             sc, norm_f_off, seam_entry_norm_off, state_proj, state_proj_bias_off, state_base_alpha_off,
             layers, eps, cond_map, seam_map, gdp_slot_to_dense, attn_slot_to_dense,
             lora_slots, lora_rank, lora_scale, lora_sha256, lora_loaded,
             lora_enabled: false, // Default hard bypass OFF until explicitly enabled!
             config_sha256, tokenizer_sha256, model_sha256, quant_profile,
             kv_cap, pos: 0, active_loops: 2,
+            pending_replay_n: 0, pending_bank: 0, pending_loops: 2,
             gguf,
         };
         eng.reset_all();
         eng
     }
 
+    fn ensure_spec_bufs(&mut self) -> Result<(), String> {
+        if !self.spec_bufs_allocated {
+            let pend_bytes = 2 * MAX_GDP_SLOTS * MAX_VERIFY_M * GDP_PEND_STRIDE * 4;
+            let raw_bytes = 2 * MAX_GDP_SLOTS * MAX_VERIFY_M * GDP_CH * 4;
+            let pend = self.gpu.try_buffer(pend_bytes)
+                .ok_or_else(|| format!("GPU OOM allocating gdp_pend_buf ({} MiB)", pend_bytes >> 20))?;
+            let raw = self.gpu.try_buffer(raw_bytes)
+                .ok_or_else(|| format!("GPU OOM allocating gdp_raw_pend_buf ({} MiB)", raw_bytes >> 20))?;
+            self.gdp_pend_buf = pend;
+            self.gdp_raw_pend_buf = raw;
+            self.spec_bufs_allocated = true;
+        }
+        Ok(())
+    }
+
+    pub fn load_drafter(&mut self, path: &Path) -> Result<[u8; 32], String> {
+        let dw = DoryDraftWeights::load(path).map_err(|e| format!("failed to load .dorydraft: {e}"))?;
+        let w_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(dw.f16_weights.as_ptr() as *const u8, dw.f16_weights.len() * 2)
+        };
+        let p_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(dw.f32_params.as_ptr() as *const u8, dw.f32_params.len() * 4)
+        };
+        self.draft_a_buf = self.gpu.buffer(self.dsc.total_floats * 4);
+        self.draft_w_buf = self.gpu.buffer_with(w_bytes);
+        self.draft_p_buf = self.gpu.buffer_with(p_bytes);
+        self.draft_offs = Some(dw.offs);
+        self.draft_loaded = true;
+        self.draft_ctx_head = 0;
+        self.draft_ctx_len = 0;
+        self.draft_pending_taps = 0;
+        Ok(dw.sha256)
+    }
+
     pub fn set_lora_enabled(&mut self, enabled: bool) {
         if enabled && !self.lora_loaded {
             panic!("cannot enable LoRA: no .dorylora loaded");
         }
-        self.lora_enabled = enabled;
+        if enabled != self.lora_enabled {
+            self.flush_pending_gdp().expect("flush_pending_gdp failed before LoRA switch");
+            self.lora_enabled = enabled;
+        }
+    }
+
+    /// Commit any deferred `rs_replay` GDP tokens into `gdp_conv_buf` and `gdp_ssm_buf` (<0.1 ms).
+    /// Mandatory fail-closed barrier before export, snapshot, session save, adapter switch, or loop-K switch!
+    pub fn flush_pending_gdp(&mut self) -> Result<(), String> {
+        if self.pending_replay_n == 0 {
+            return Ok(());
+        }
+        let slot_ids = self.gdp_slot_ids_for_loops(self.pending_loops);
+        let cb = self.gpu.cmd();
+        let enc = Enc::new(&cb);
+        self.bind_all_bufs(&enc);
+        for &sid in &slot_ids {
+            let dense = self.gdp_slot_to_dense[&sid];
+            let ca = GdpConvSpecArgs {
+                v_off: 0, k_off: 0, q_off: 0, a_off: 0, b_off: 0,
+                conv_out_off: 0, decay_off: 0, beta_off: 0,
+                conv_w_off: 0, dt_off: 0, alog_off: 0,
+                slot_idx: dense,
+                m_tokens: 0,
+                replay_n: self.pending_replay_n as u32,
+                save_snaps: 0,
+                read_bank: self.pending_bank as u32,
+                write_bank: (1 - self.pending_bank) as u32,
+            };
+            enc.pso(&self.psos.gdp_conv_spec);
+            enc.bytes(&ca, 5);
+            enc.dispatch((GDP_CH.div_ceil(256), 1, 1), 256);
+
+            let ra = GdpRecArgs {
+                conv_out_off: 0, decay_off: 0, beta_off: 0, out_off: 0,
+                slot_idx: dense,
+                m_tokens: 0,
+                replay_n: self.pending_replay_n as u32,
+                save_snaps: 0,
+                read_bank: self.pending_bank as u32,
+            };
+            enc.pso(&self.psos.gdp_rec);
+            enc.bytes(&ra, 5);
+            enc.dispatch_2d((GDP_VHD / 4, GDP_HV, 1), (32, 4, 1));
+        }
+        enc.end();
+        cb.commit();
+        try_wait_ok(&cb, "dory_flush_pending_gdp")?;
+        self.pending_replay_n = 0;
+        Ok(())
     }
 
     /// Clear ALL state: attention KV pos, GDP recurrent matrices, and GDP conv history.
     pub fn reset_all(&mut self) {
         self.pos = 0;
+        self.pending_replay_n = 0;
+        self.draft_ctx_head = 0;
+        self.draft_ctx_len = 0;
+        self.draft_pending_taps = 0;
         unsafe {
             std::ptr::write_bytes(self.gdp_conv_buf.contents().as_ptr() as *mut u8, 0, self.gdp_conv_buf.length());
             std::ptr::write_bytes(self.gdp_ssm_buf.contents().as_ptr() as *mut u8, 0, self.gdp_ssm_buf.length());
@@ -843,7 +1100,11 @@ impl DoryEngine {
 
     /// Clear ONLY attention KV & GDP conv history (keeping mounted GDP recurrent states intact!).
     pub fn reset_kv_and_conv(&mut self) {
+        self.flush_pending_gdp().expect("flush_pending_gdp failed before reset_kv_and_conv");
         self.pos = 0;
+        self.draft_ctx_head = 0;
+        self.draft_ctx_len = 0;
+        self.draft_pending_taps = 0;
         unsafe {
             std::ptr::write_bytes(self.gdp_conv_buf.contents().as_ptr() as *mut u8, 0, self.gdp_conv_buf.length());
         }
@@ -866,8 +1127,276 @@ impl DoryEngine {
         ids
     }
 
+    /// Sorted logical NoPE attention slot IDs for a given `num_loops` (3 + 3*K).
+    pub fn attn_slot_ids_for_loops(&self, num_loops: usize) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(3 + 3 * num_loops);
+        for (li, l) in self.layers.iter().enumerate() {
+            if !matches!(l.mixer, Mixer::Attn { .. }) { continue; }
+            if li < N_INPUT || li >= N_INPUT + N_RECURRENT {
+                ids.push(li as u32);
+            } else {
+                for lp in 0..num_loops {
+                    ids.push((li + lp * N_LAYERS) as u32);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Fallible export of bit-exact `.dorysession` v1 (checks 8 GiB limit before allocating!).
+    pub fn try_export_session(&mut self, num_loops: usize) -> Result<DorySession, String> {
+        self.flush_pending_gdp()?;
+        let gdp_slot_ids = self.gdp_slot_ids_for_loops(num_loops);
+        let attn_slot_ids = self.attn_slot_ids_for_loops(num_loops);
+        let pos = self.pos;
+        let conv_stride = 3 * GDP_CH;
+        let ssm_elems = gdp_slot_ids.len().checked_mul(GDP_SLOT_ELEMS).ok_or_else(|| "ssm overflow".to_string())?;
+        let conv_elems = gdp_slot_ids.len().checked_mul(conv_stride).ok_or_else(|| "conv overflow".to_string())?;
+        let kv_per_half = pos.checked_mul(ATTN_KV_STRIDE).ok_or_else(|| "kv_per_half overflow".to_string())?;
+        let kv_elems = attn_slot_ids.len().checked_mul(2).and_then(|v| v.checked_mul(kv_per_half))
+            .ok_or_else(|| "kv_elems overflow".to_string())?;
+        let total_bytes = (crate::cartridge::SESS_HEADER_BYTES as u64)
+            .checked_add((gdp_slot_ids.len() as u64) * 4)
+            .and_then(|v| v.checked_add((attn_slot_ids.len() as u64) * 4))
+            .and_then(|v| v.checked_add((ssm_elems as u64) * 4))
+            .and_then(|v| v.checked_add((conv_elems as u64) * 4))
+            .and_then(|v| v.checked_add((kv_elems as u64) * 2))
+            .and_then(|v| v.checked_add(crate::cartridge::SESS_TRAILER_BYTES as u64))
+            .ok_or_else(|| "session total_bytes overflow".to_string())?;
+        if total_bytes > crate::cartridge::SESS_MAX_FILE_BYTES {
+            return Err(format!("session size ({total_bytes} B) exceeds 8 GiB limit"));
+        }
+
+        let mut gdp_ssm = Vec::new();
+        gdp_ssm.try_reserve_exact(ssm_elems).map_err(|_| "OOM allocating session gdp_ssm".to_string())?;
+        gdp_ssm.resize(ssm_elems, 0.0f32);
+        let mut gdp_conv = Vec::new();
+        gdp_conv.try_reserve_exact(conv_elems).map_err(|_| "OOM allocating session gdp_conv".to_string())?;
+        gdp_conv.resize(conv_elems, 0.0f32);
+        let ssm_ptr = self.gdp_ssm_buf.contents().as_ptr() as *const f32;
+        let conv_ptr = self.gdp_conv_buf.contents().as_ptr() as *const f32;
+        for (i, &sid) in gdp_slot_ids.iter().enumerate() {
+            let dense = self.gdp_slot_to_dense[&sid] as usize;
+            unsafe {
+                std::ptr::copy_nonoverlapping(ssm_ptr.add(dense * GDP_SLOT_ELEMS), gdp_ssm.as_mut_ptr().add(i * GDP_SLOT_ELEMS), GDP_SLOT_ELEMS);
+                std::ptr::copy_nonoverlapping(conv_ptr.add(dense * conv_stride), gdp_conv.as_mut_ptr().add(i * conv_stride), conv_stride);
+            }
+        }
+
+        let mut kv_f16 = Vec::new();
+        kv_f16.try_reserve_exact(kv_elems).map_err(|_| "OOM allocating session kv_f16".to_string())?;
+        kv_f16.resize(kv_elems, 0u16);
+        let kv_ptr = self.kv_buf.contents().as_ptr() as *const u16;
+        for (i, &sid) in attn_slot_ids.iter().enumerate() {
+            let dense = self.attn_slot_to_dense[&sid] as usize;
+            let src_k = dense * 2 * self.kv_cap * ATTN_KV_STRIDE;
+            let src_v = src_k + self.kv_cap * ATTN_KV_STRIDE;
+            let dst_k = i * 2 * kv_per_half;
+            let dst_v = dst_k + kv_per_half;
+            if kv_per_half > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(kv_ptr.add(src_k), kv_f16.as_mut_ptr().add(dst_k), kv_per_half);
+                    std::ptr::copy_nonoverlapping(kv_ptr.add(src_v), kv_f16.as_mut_ptr().add(dst_v), kv_per_half);
+                }
+            }
+        }
+
+        let meta = SessionMeta {
+            num_loops: num_loops as u32,
+            pos: pos as u32,
+            flags: if self.lora_enabled { CART_FLAG_HAS_LORA } else { 0 },
+            lora_rank: if self.lora_enabled { self.lora_rank } else { 0 },
+            lora_scale: if self.lora_enabled { self.lora_scale } else { 0.0 },
+            n_tokens_encoded: pos as u64,
+            config_sha256: self.config_sha256,
+            tokenizer_sha256: self.tokenizer_sha256,
+            lora_sha256: if self.lora_enabled { self.lora_sha256 } else { [0u8; 32] },
+            quant_profile: self.quant_profile.clone(),
+            model_sha256: self.model_sha256,
+        };
+        Ok(DorySession { meta, gdp_slot_ids, attn_slot_ids, gdp_ssm, gdp_conv, kv_f16, sha256: [0u8; 32] })
+    }
+
+    /// Export full bit-exact `.dorysession` v1 (FP32 GDP + FP32 conv + FP16 NoPE KV).
+    pub fn export_session(&mut self, num_loops: usize) -> DorySession {
+        self.try_export_session(num_loops).expect("export_session failed")
+    }
+
+    /// Shared strict ABI, hash, LoRA, and payload-length validation for `.dorysession` v1.
+    fn validate_session_compat(&self, sess: &DorySession, expected_loops: usize, expected_adapter: bool) -> Result<(), String> {
+        if !(1..=MAX_LOOPS).contains(&expected_loops) {
+            return Err(format!("invalid requested K={expected_loops}"));
+        }
+        if sess.meta.num_loops as usize != expected_loops {
+            return Err(format!("session num_loops={} != requested K={expected_loops}", sess.meta.num_loops));
+        }
+        let exp_gdp = self.gdp_slot_ids_for_loops(expected_loops);
+        let exp_attn = self.attn_slot_ids_for_loops(expected_loops);
+        if sess.gdp_slot_ids != exp_gdp {
+            return Err("session GDP slot layout mismatch".into());
+        }
+        if sess.attn_slot_ids != exp_attn {
+            return Err("session Attn slot layout mismatch".into());
+        }
+        if sess.meta.config_sha256 != self.config_sha256 || sess.meta.tokenizer_sha256 != self.tokenizer_sha256 {
+            return Err("session config/tokenizer hash mismatch".into());
+        }
+        if sess.meta.quant_profile != self.quant_profile || sess.meta.model_sha256 != self.model_sha256 {
+            return Err("session quant_profile/model_sha256 mismatch".into());
+        }
+        let has_lora = (sess.meta.flags & CART_FLAG_HAS_LORA) != 0;
+        if has_lora != expected_adapter {
+            return Err(format!("session adapter flag ({has_lora}) != requested ({expected_adapter})"));
+        }
+        if has_lora {
+            if !self.lora_loaded
+                || sess.meta.lora_sha256 != self.lora_sha256
+                || sess.meta.lora_rank != self.lora_rank
+                || (sess.meta.lora_scale - self.lora_scale).abs() > 1e-6
+            {
+                return Err("session LoRA hash/rank/scale mismatch".into());
+            }
+        }
+        let pos = sess.meta.pos as usize;
+        let exp_ssm = exp_gdp.len().checked_mul(GDP_SLOT_ELEMS).ok_or_else(|| "ssm len overflow".to_string())?;
+        let exp_conv = exp_gdp.len().checked_mul(3 * GDP_CH).ok_or_else(|| "conv len overflow".to_string())?;
+        let exp_kv = exp_attn
+            .len()
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(pos))
+            .and_then(|v| v.checked_mul(ATTN_KV_STRIDE))
+            .ok_or_else(|| "kv len overflow".to_string())?;
+        if sess.gdp_ssm.len() != exp_ssm || sess.gdp_conv.len() != exp_conv || sess.kv_f16.len() != exp_kv {
+            return Err("session payload vector lengths do not match header dimensions".into());
+        }
+        Ok(())
+    }
+
+    /// Mount a bit-exact `.dorysession` v1 (FP32 GDP + FP32 conv + FP16 NoPE KV) in ~50-290 ms!
+    pub fn mount_session(&mut self, sess: &DorySession, expected_loops: usize, expected_adapter: bool) -> Result<(), String> {
+        self.validate_session_compat(sess, expected_loops, expected_adapter)?;
+        let pos = sess.meta.pos as usize;
+        self.reset_all();
+        self.try_ensure_kv_cap(pos.max(1))?;
+        self.lora_enabled = expected_adapter;
+        self.active_loops = expected_loops;
+        self.pos = pos;
+
+        let conv_stride = 3 * GDP_CH;
+        let ssm_ptr = self.gdp_ssm_buf.contents().as_ptr() as *mut f32;
+        let conv_ptr = self.gdp_conv_buf.contents().as_ptr() as *mut f32;
+        for (i, &sid) in sess.gdp_slot_ids.iter().enumerate() {
+            let dense = self.gdp_slot_to_dense[&sid] as usize;
+            unsafe {
+                std::ptr::copy_nonoverlapping(sess.gdp_ssm.as_ptr().add(i * GDP_SLOT_ELEMS), ssm_ptr.add(dense * GDP_SLOT_ELEMS), GDP_SLOT_ELEMS);
+                std::ptr::copy_nonoverlapping(sess.gdp_conv.as_ptr().add(i * conv_stride), conv_ptr.add(dense * conv_stride), conv_stride);
+            }
+        }
+
+        let kv_per_half = pos * ATTN_KV_STRIDE;
+        let kv_ptr = self.kv_buf.contents().as_ptr() as *mut u16;
+        if kv_per_half > 0 {
+            for (i, &sid) in sess.attn_slot_ids.iter().enumerate() {
+                let dense = self.attn_slot_to_dense[&sid] as usize;
+                let dst_k = dense * 2 * self.kv_cap * ATTN_KV_STRIDE;
+                let dst_v = dst_k + self.kv_cap * ATTN_KV_STRIDE;
+                let src_k = i * 2 * kv_per_half;
+                let src_v = src_k + kv_per_half;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(sess.kv_f16.as_ptr().add(src_k), kv_ptr.add(dst_k), kv_per_half);
+                    std::ptr::copy_nonoverlapping(sess.kv_f16.as_ptr().add(src_v), kv_ptr.add(dst_v), kv_per_half);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Experimental Zero-RoPE Per-File Splice:
+    /// Concatenates NoPE KV caches `[S_0 || S_1 || ...]` along sequence axis (zero RoPE rotation needed!)
+    /// and composes GDP states via `Delta_Centered` (`S_base + sum_i (S_i - S_base)` or mean if no base),
+    /// zeroing conv history at the splice boundary.
+    pub fn mount_spliced_sessions(
+        &mut self,
+        sessions: &[&DorySession],
+        base_session: Option<&DorySession>,
+        expected_loops: usize,
+        expected_adapter: bool,
+    ) -> Result<(), String> {
+        if sessions.is_empty() {
+            return Err("sessions must be non-empty".into());
+        }
+        let exp_gdp = self.gdp_slot_ids_for_loops(expected_loops);
+        let exp_attn = self.attn_slot_ids_for_loops(expected_loops);
+        if let Some(base) = base_session {
+            self.validate_session_compat(base, expected_loops, expected_adapter)?;
+        }
+        let mut total_pos = 0usize;
+        for s in sessions {
+            self.validate_session_compat(s, expected_loops, expected_adapter)?;
+            total_pos = total_pos.checked_add(s.meta.pos as usize).ok_or_else(|| "spliced total_pos overflow".to_string())?;
+        }
+        self.reset_all();
+        self.try_ensure_kv_cap(total_pos.max(1))?;
+        self.lora_enabled = expected_adapter;
+        self.active_loops = expected_loops;
+        self.pos = total_pos;
+
+        // 1. Compose GDP states (Delta_Centered if base_session provided, else arithmetic mean)
+        let ssm_ptr = self.gdp_ssm_buf.contents().as_ptr() as *mut f32;
+        let inv_n = 1.0f32 / (sessions.len() as f32);
+        for (i, &sid) in exp_gdp.iter().enumerate() {
+            let dense = self.gdp_slot_to_dense[&sid] as usize;
+            let dst = unsafe { std::slice::from_raw_parts_mut(ssm_ptr.add(dense * GDP_SLOT_ELEMS), GDP_SLOT_ELEMS) };
+            let off = i * GDP_SLOT_ELEMS;
+            if let Some(base) = base_session {
+                let bs = &base.gdp_ssm[off..off + GDP_SLOT_ELEMS];
+                dst.copy_from_slice(bs);
+                for s in sessions {
+                    let ss = &s.gdp_ssm[off..off + GDP_SLOT_ELEMS];
+                    for j in 0..GDP_SLOT_ELEMS {
+                        dst[j] += ss[j] - bs[j];
+                    }
+                }
+            } else {
+                dst.fill(0.0);
+                for s in sessions {
+                    let ss = &s.gdp_ssm[off..off + GDP_SLOT_ELEMS];
+                    for j in 0..GDP_SLOT_ELEMS {
+                        dst[j] += ss[j] * inv_n;
+                    }
+                }
+            }
+        }
+        // Conv history stays zeroed at splice seam!
+
+        // 2. Concatenate Zero-RoPE NoPE KV caches along sequence axis!
+        let kv_ptr = self.kv_buf.contents().as_ptr() as *mut u16;
+        let mut cursor = 0usize;
+        for s in sessions {
+            let spos = s.meta.pos as usize;
+            let kv_per_half = spos * ATTN_KV_STRIDE;
+            if kv_per_half > 0 {
+                for (i, &sid) in exp_attn.iter().enumerate() {
+                    let dense = self.attn_slot_to_dense[&sid] as usize;
+                    let dst_k = (dense * 2 * self.kv_cap + cursor) * ATTN_KV_STRIDE;
+                    let dst_v = (dense * 2 * self.kv_cap + self.kv_cap + cursor) * ATTN_KV_STRIDE;
+                    let src_k = i * 2 * kv_per_half;
+                    let src_v = src_k + kv_per_half;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(s.kv_f16.as_ptr().add(src_k), kv_ptr.add(dst_k), kv_per_half);
+                        std::ptr::copy_nonoverlapping(s.kv_f16.as_ptr().add(src_v), kv_ptr.add(dst_v), kv_per_half);
+                    }
+                }
+            }
+            cursor += spos;
+        }
+        Ok(())
+    }
+
     /// Export current GDP fast-weight states into a `.dorycart` v1 (0 B KV, 0 B conv, BF16 RNE, PyTorch [hv, k, v] layout!).
-    pub fn export_cartridge(&self, num_loops: usize, n_tokens_encoded: u64) -> DoryCartridge {
+    pub fn export_cartridge(&mut self, num_loops: usize, n_tokens_encoded: u64) -> DoryCartridge {
+        self.flush_pending_gdp().expect("flush_pending_gdp failed before export_cartridge");
         let slot_ids = self.gdp_slot_ids_for_loops(num_loops);
         let mut states_bf16 = vec![0u16; slot_ids.len() * GDP_SLOT_ELEMS];
         let ssm_ptr = self.gdp_ssm_buf.contents().as_ptr() as *const f32;
@@ -949,6 +1478,7 @@ impl DoryEngine {
             }
         }
         self.reset_all();
+        self.lora_enabled = expected_adapter;
         self.active_loops = expected_loops;
         let ssm_ptr = self.gdp_ssm_buf.contents().as_ptr() as *mut f32;
         for (si, &sid) in cart.slot_ids.iter().enumerate() {
@@ -1014,6 +1544,190 @@ impl DoryEngine {
         enc.buf(&self.gdp_conv_buf, 0, 9);
         enc.buf(&self.gdp_ssm_buf, 0, 10);
         enc.buf(&self.lora_buf, 0, 11);
+        enc.buf(&self.gdp_pend_buf, 0, 12);
+        enc.buf(&self.gdp_raw_pend_buf, 0, 13);
+        enc.buf(&self.draft_a_buf, 0, 14);
+        enc.buf(&self.draft_w_buf, 0, 15);
+        enc.buf(&self.draft_p_buf, 0, 16);
+    }
+
+    fn enc_commit_draft_taps(&mut self, enc: &Enc, start_row: usize, count: usize) {
+        let Some(offs) = self.draft_offs else { return; };
+        let kv_dim = (DRAFT_NKV * DRAFT_HD) as u32;
+        let mut off = 0usize;
+        while off < count {
+            let sub = (count - off).min(16);
+            let tap_in = self.dsc.taps_tmp + ((start_row + off) * 4 * H) as u32;
+            // 1. tap_proj: (sub, 12288) -> (sub, 768)
+            let ga = DraftGemvArgs {
+                w_off: offs.tap_proj_f16, in_off: tap_in, out_off: self.dsc.ctx_h_tmp, out_h_off: 0,
+                rows: DRAFT_DIM as u32, cols: (4 * H) as u32, m_tokens: sub as u32,
+                add_to_out: 0, in_from_a: 0, to_main_a: 0,
+            };
+            enc.pso(&self.psos.draft_gemv); enc.bytes(&ga, 5); enc.dispatch((DRAFT_DIM.div_ceil(4), 1, 1), 128); enc.barrier();
+            // 2. tap_norm in-place
+            let na = DraftNormArgs { in_off: self.dsc.ctx_h_tmp, out_off: self.dsc.ctx_h_tmp, w_off: offs.tap_norm_f32, dim: DRAFT_DIM as u32, eps: 1e-6 };
+            enc.pso(&self.psos.draft_rmsnorm); enc.bytes(&na, 5); enc.dispatch((sub, 1, 1), 32); enc.barrier();
+
+            let write_head = (self.draft_ctx_head + self.draft_ctx_len) % DRAFT_CTX_CAP;
+            for l in 0..DRAFT_LAYERS {
+                let lo = offs.layers[l];
+                // k_proj -> k_norm -> ring_append
+                let gk = DraftGemvArgs {
+                    w_off: lo.k_f16, in_off: self.dsc.ctx_h_tmp, out_off: self.dsc.ctx_kv_tmp, out_h_off: 0,
+                    rows: kv_dim, cols: DRAFT_DIM as u32, m_tokens: sub as u32,
+                    add_to_out: 0, in_from_a: 0, to_main_a: 0,
+                };
+                enc.pso(&self.psos.draft_gemv); enc.bytes(&gk, 5); enc.dispatch(((kv_dim as usize).div_ceil(4), 1, 1), 128); enc.barrier();
+                let kn = DraftNormArgs { in_off: self.dsc.ctx_kv_tmp, out_off: self.dsc.ctx_kv_tmp, w_off: lo.k_norm_f32, dim: DRAFT_HD as u32, eps: 1e-6 };
+                enc.pso(&self.psos.draft_rmsnorm); enc.bytes(&kn, 5); enc.dispatch((sub * DRAFT_NKV, 1, 1), 32); enc.barrier();
+                let rk = DraftRingArgs { src_off: self.dsc.ctx_kv_tmp, dst_base: self.dsc.ctx_k[l], write_head: write_head as u32, cap: DRAFT_CTX_CAP as u32, dim: kv_dim };
+                enc.pso(&self.psos.draft_ring_append); enc.bytes(&rk, 5); enc.dispatch((1, sub, 1), 256); enc.barrier();
+
+                // v_proj -> ring_append
+                let gv = DraftGemvArgs {
+                    w_off: lo.v_f16, in_off: self.dsc.ctx_h_tmp, out_off: self.dsc.ctx_kv_tmp, out_h_off: 0,
+                    rows: kv_dim, cols: DRAFT_DIM as u32, m_tokens: sub as u32,
+                    add_to_out: 0, in_from_a: 0, to_main_a: 0,
+                };
+                enc.pso(&self.psos.draft_gemv); enc.bytes(&gv, 5); enc.dispatch(((kv_dim as usize).div_ceil(4), 1, 1), 128); enc.barrier();
+                let rv = DraftRingArgs { src_off: self.dsc.ctx_kv_tmp, dst_base: self.dsc.ctx_v[l], write_head: write_head as u32, cap: DRAFT_CTX_CAP as u32, dim: kv_dim };
+                enc.pso(&self.psos.draft_ring_append); enc.bytes(&rv, 5); enc.dispatch((1, sub, 1), 256); enc.barrier();
+            }
+            // Advance circular ring buffer pointers
+            let total = self.draft_ctx_len + sub;
+            if total > DRAFT_CTX_CAP {
+                let overflow = total - DRAFT_CTX_CAP;
+                self.draft_ctx_head = (self.draft_ctx_head + overflow) % DRAFT_CTX_CAP;
+                self.draft_ctx_len = DRAFT_CTX_CAP;
+            } else {
+                self.draft_ctx_len = total;
+            }
+            off += sub;
+        }
+    }
+
+    /// Run `DoryDraftV1` in ONE Metal command buffer (committing any pending taps, running the 2-layer
+    /// 8-pos masked block drafter + shared target `lm_head` + `argmax_rows`), returning `k` (`1..=7`) draft tokens!
+    pub fn draft_propose(&mut self, anchor_tok: u32, k: usize) -> Result<Vec<u32>, String> {
+        let Some(offs) = self.draft_offs else { return Ok(Vec::new()); };
+        let k = k.clamp(1, DRAFT_SLOTS);
+        if (anchor_tok as usize) >= VOCAB {
+            return Err("draft anchor token out of range".into());
+        }
+        unsafe { *(self.toks_buf.contents().as_ptr() as *mut u32) = anchor_tok; }
+
+        let cb = self.gpu.cmd();
+        let enc = Enc::new(&cb);
+        self.bind_all_bufs(&enc);
+
+        // 0. Commit any newly accepted post-GDP target taps into drafter's circular KV ring!
+        if self.draft_pending_taps > 0 {
+            let n = self.draft_pending_taps;
+            self.draft_pending_taps = 0;
+            self.enc_commit_draft_taps(&enc, 0, n);
+        }
+
+        // 1. Embed anchor_tok using target's embed_tokens -> A[sc.h], then emb_proj -> DA[anc_h]
+        let ea = EmbedArgs {
+            emb_lo: self.embed.off as u32, emb_hi: (self.embed.off >> 32) as u32,
+            row_bytes: self.embed.row_bytes, ty: self.embed.ty, out_off: self.sc.h,
+        };
+        enc.pso(&self.psos.embed); enc.bytes(&ea, 5); enc.dispatch((1, 1, 1), 256); enc.barrier();
+
+        let ep = DraftGemvArgs {
+            w_off: offs.emb_proj_f16, in_off: self.sc.h, out_off: self.dsc.anc_h, out_h_off: 0,
+            rows: DRAFT_DIM as u32, cols: H as u32, m_tokens: 1,
+            add_to_out: 0, in_from_a: 1, to_main_a: 0,
+        };
+        enc.pso(&self.psos.draft_gemv); enc.bytes(&ep, 5); enc.dispatch((DRAFT_DIM.div_ceil(4), 1, 1), 128); enc.barrier();
+
+        // 2. Build x_blk[8, 768] = [anc_h, mask_emb[0..7]]
+        let ba = DraftBlkArgs { anc_off: self.dsc.anc_h, mask_off: offs.mask_emb_f32, out_off: self.dsc.x_blk };
+        enc.pso(&self.psos.draft_build_blk); enc.bytes(&ba, 5); enc.dispatch((DRAFT_DIM / 256, DRAFT_BLOCK_LEN, 1), 256); enc.barrier();
+
+        // 3. Two DraftBlocks on 8-token block attending to cached context ring
+        let kv_dim = (DRAFT_NKV * DRAFT_HD) as u32;
+        for l in 0..DRAFT_LAYERS {
+            let lo = offs.layers[l];
+            let n1 = DraftNormArgs { in_off: self.dsc.x_blk, out_off: self.dsc.h_blk, w_off: lo.norm1_f32, dim: DRAFT_DIM as u32, eps: 1e-6 };
+            enc.pso(&self.psos.draft_rmsnorm); enc.bytes(&n1, 5); enc.dispatch((DRAFT_BLOCK_LEN, 1, 1), 32); enc.barrier();
+
+            let gq = DraftGemvArgs { w_off: lo.q_f16, in_off: self.dsc.h_blk, out_off: self.dsc.q_blk, out_h_off: 0, rows: DRAFT_DIM as u32, cols: DRAFT_DIM as u32, m_tokens: DRAFT_BLOCK_LEN as u32, add_to_out: 0, in_from_a: 0, to_main_a: 0 };
+            let gk = DraftGemvArgs { w_off: lo.k_f16, in_off: self.dsc.h_blk, out_off: self.dsc.k_blk, out_h_off: 0, rows: kv_dim, cols: DRAFT_DIM as u32, m_tokens: DRAFT_BLOCK_LEN as u32, add_to_out: 0, in_from_a: 0, to_main_a: 0 };
+            let gv = DraftGemvArgs { w_off: lo.v_f16, in_off: self.dsc.h_blk, out_off: self.dsc.v_blk, out_h_off: 0, rows: kv_dim, cols: DRAFT_DIM as u32, m_tokens: DRAFT_BLOCK_LEN as u32, add_to_out: 0, in_from_a: 0, to_main_a: 0 };
+            enc.pso(&self.psos.draft_gemv);
+            enc.bytes(&gq, 5); enc.dispatch((DRAFT_DIM.div_ceil(4), 1, 1), 128);
+            enc.bytes(&gk, 5); enc.dispatch(((kv_dim as usize).div_ceil(4), 1, 1), 128);
+            enc.bytes(&gv, 5); enc.dispatch(((kv_dim as usize).div_ceil(4), 1, 1), 128);
+            enc.barrier();
+
+            let qn = DraftNormArgs { in_off: self.dsc.q_blk, out_off: self.dsc.q_blk, w_off: lo.q_norm_f32, dim: DRAFT_HD as u32, eps: 1e-6 };
+            let kn = DraftNormArgs { in_off: self.dsc.k_blk, out_off: self.dsc.k_blk, w_off: lo.k_norm_f32, dim: DRAFT_HD as u32, eps: 1e-6 };
+            enc.pso(&self.psos.draft_rmsnorm);
+            enc.bytes(&qn, 5); enc.dispatch((DRAFT_BLOCK_LEN * DRAFT_NQ, 1, 1), 32);
+            enc.bytes(&kn, 5); enc.dispatch((DRAFT_BLOCK_LEN * DRAFT_NKV, 1, 1), 32);
+            enc.barrier();
+
+            let sa = DraftSdpaArgs {
+                q_off: self.dsc.q_blk, blk_k_off: self.dsc.k_blk, blk_v_off: self.dsc.v_blk,
+                ctx_k_base: self.dsc.ctx_k[l], ctx_v_base: self.dsc.ctx_v[l], out_off: self.dsc.attn_out,
+                ctx_head: self.draft_ctx_head as u32, ctx_len: self.draft_ctx_len as u32, ctx_cap: DRAFT_CTX_CAP as u32,
+            };
+            enc.pso(&self.psos.draft_sdpa); enc.bytes(&sa, 5); enc.dispatch((DRAFT_NQ, DRAFT_BLOCK_LEN, 1), 32); enc.barrier();
+
+            let go = DraftGemvArgs { w_off: lo.o_f16, in_off: self.dsc.attn_out, out_off: self.dsc.x_blk, out_h_off: 0, rows: DRAFT_DIM as u32, cols: DRAFT_DIM as u32, m_tokens: DRAFT_BLOCK_LEN as u32, add_to_out: 1, in_from_a: 0, to_main_a: 0 };
+            enc.pso(&self.psos.draft_gemv); enc.bytes(&go, 5); enc.dispatch((DRAFT_DIM.div_ceil(4), 1, 1), 128); enc.barrier();
+
+            let n2 = DraftNormArgs { in_off: self.dsc.x_blk, out_off: self.dsc.h_blk, w_off: lo.norm2_f32, dim: DRAFT_DIM as u32, eps: 1e-6 };
+            enc.pso(&self.psos.draft_rmsnorm); enc.bytes(&n2, 5); enc.dispatch((DRAFT_BLOCK_LEN, 1, 1), 32); enc.barrier();
+
+            let gg = DraftGemvArgs { w_off: lo.gate_f16, in_off: self.dsc.h_blk, out_off: self.dsc.ff_gate, out_h_off: 0, rows: DRAFT_FF as u32, cols: DRAFT_DIM as u32, m_tokens: DRAFT_BLOCK_LEN as u32, add_to_out: 0, in_from_a: 0, to_main_a: 0 };
+            let gu = DraftGemvArgs { w_off: lo.up_f16, in_off: self.dsc.h_blk, out_off: self.dsc.ff_up, out_h_off: 0, rows: DRAFT_FF as u32, cols: DRAFT_DIM as u32, m_tokens: DRAFT_BLOCK_LEN as u32, add_to_out: 0, in_from_a: 0, to_main_a: 0 };
+            enc.pso(&self.psos.draft_gemv);
+            enc.bytes(&gg, 5); enc.dispatch((DRAFT_FF.div_ceil(4), 1, 1), 128);
+            enc.bytes(&gu, 5); enc.dispatch((DRAFT_FF.div_ceil(4), 1, 1), 128);
+            enc.barrier();
+
+            let sw = DraftSwigluArgs { gate_off: self.dsc.ff_gate, up_off: self.dsc.ff_up, n_total: (DRAFT_BLOCK_LEN * DRAFT_FF) as u32 };
+            enc.pso(&self.psos.draft_swiglu); enc.bytes(&sw, 5); enc.dispatch(((DRAFT_BLOCK_LEN * DRAFT_FF).div_ceil(256), 1, 1), 256); enc.barrier();
+
+            let gd = DraftGemvArgs { w_off: lo.down_f16, in_off: self.dsc.ff_gate, out_off: self.dsc.x_blk, out_h_off: 0, rows: DRAFT_DIM as u32, cols: DRAFT_FF as u32, m_tokens: DRAFT_BLOCK_LEN as u32, add_to_out: 1, in_from_a: 0, to_main_a: 0 };
+            enc.pso(&self.psos.draft_gemv); enc.bytes(&gd, 5); enc.dispatch((DRAFT_DIM.div_ceil(4), 1, 1), 128); enc.barrier();
+        }
+
+        // 4. out_norm + out_proj on positions 1..=k -> A[sc.norm] (and A[sc.norm_h] if k >= 5)
+        let on = DraftNormArgs { in_off: self.dsc.x_blk + DRAFT_DIM as u32, out_off: self.dsc.h_blk, w_off: offs.out_norm_f32, dim: DRAFT_DIM as u32, eps: 1e-6 };
+        enc.pso(&self.psos.draft_rmsnorm); enc.bytes(&on, 5); enc.dispatch((k, 1, 1), 32); enc.barrier();
+
+        let op = DraftGemvArgs {
+            w_off: offs.out_proj_f16, in_off: self.dsc.h_blk, out_off: self.sc.norm,
+            out_h_off: if k >= 5 { self.sc.norm_h } else { 0 },
+            rows: H as u32, cols: DRAFT_DIM as u32, m_tokens: k as u32,
+            add_to_out: 0, in_from_a: 0, to_main_a: 1,
+        };
+        enc.pso(&self.psos.draft_gemv); enc.bytes(&op, 5); enc.dispatch((H.div_ceil(4), 1, 1), 128); enc.barrier();
+
+        // 5. Shared target LM head + multi-row deterministic GPU argmax -> TOKS[16..16+k]!
+        self.enc_lm_head_all_rows(&enc, k);
+        let ara = ArgmaxRowsArgs { val_off: self.sc.argmax_val, idx_off: self.sc.argmax_idx, out_tok_off: MAX_VERIFY_M as u32 };
+        enc.barrier();
+        enc.pso(&self.psos.argmax_rows_s1); enc.bytes(&ara, 5); enc.dispatch((256, k, 1), 256); enc.barrier();
+        enc.pso(&self.psos.argmax_rows_s2); enc.bytes(&ara, 5); enc.dispatch((1, k, 1), 256);
+
+        enc.end();
+        cb.commit();
+        try_wait_ok(&cb, "dory_draft_propose")?;
+
+        let mut out = vec![0u32; k];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (self.toks_buf.contents().as_ptr() as *const u32).add(MAX_VERIFY_M),
+                out.as_mut_ptr(),
+                k,
+            );
+        }
+        Ok(out)
     }
 
     #[inline]
@@ -1208,7 +1922,7 @@ impl DoryEngine {
         enc.barrier();
     }
 
-    fn enc_layer(&self, enc: &Enc, li: usize, loop_slot: Option<usize>, slot_id: u32, x_off: u32, m: usize, pos0: usize, k: usize) {
+    fn enc_layer(&self, enc: &Enc, li: usize, loop_slot: Option<usize>, slot_id: u32, x_off: u32, m: usize, pos0: usize, k: usize, replay_n: usize, save_snaps: bool, read_bank: usize, write_bank: usize) {
         let layer = &self.layers[li];
         let use_mt = m >= 5;
         let cond = loop_slot.map(|ls| self.cond_map[&(k, ls, li)]);
@@ -1290,7 +2004,8 @@ impl DoryEngine {
         match layer.mixer {
             Mixer::Gdp { z, v, k: wk, q, b, a, out, conv_w_off, dt_off, alog_off, gnorm_w_off } => {
                 let dense_slot = self.gdp_slot_to_dense[&slot_id];
-                if m == 1 && !self.lora_enabled {
+                let use_spec_conv = save_snaps || replay_n > 0;
+                if m == 1 && !self.lora_enabled && !use_spec_conv {
                     // Fused conv1d_m1 + decay + beta directly inside v/k/q/a/b GEMV epilogues (-34 dispatches & -34 barriers/tok!)
                     self.enc_gemv_m1_fast(enc, z, self.sc.norm, self.sc.gdp_z, 0, false, 0, false);
                     self.enc_gemv_m1_aux(enc, v, self.sc.norm, self.sc.gdp_conv_out, 0, false, 6, false, conv_w_off, 0, dense_slot);
@@ -1314,37 +2029,61 @@ impl DoryEngine {
                         self.enc_lora_gdp_up_concurrent(enc, li, m);
                     }
 
-                    let ca = GdpConvArgs {
-                        v_off: self.sc.gdp_v,
-                        k_off: self.sc.gdp_k,
-                        q_off: self.sc.gdp_q,
-                        a_off: self.sc.gdp_a,
-                        b_off: self.sc.gdp_b,
-                        conv_out_off: self.sc.gdp_conv_out,
-                        decay_off: self.sc.gdp_decay,
-                        beta_off: self.sc.gdp_beta,
-                        conv_w_off, dt_off, alog_off,
-                        slot_idx: dense_slot,
-                        m_tokens: m as u32,
-                    };
-                    if m == 1 {
-                        enc.pso(&self.psos.gdp_conv_m1);
-                        enc.bytes(&ca, 5);
+                    if use_spec_conv {
+                        let csa = GdpConvSpecArgs {
+                            v_off: self.sc.gdp_v,
+                            k_off: self.sc.gdp_k,
+                            q_off: self.sc.gdp_q,
+                            a_off: self.sc.gdp_a,
+                            b_off: self.sc.gdp_b,
+                            conv_out_off: self.sc.gdp_conv_out,
+                            decay_off: self.sc.gdp_decay,
+                            beta_off: self.sc.gdp_beta,
+                            conv_w_off, dt_off, alog_off,
+                            slot_idx: dense_slot,
+                            m_tokens: m as u32,
+                            replay_n: replay_n as u32,
+                            save_snaps: if save_snaps { 1 } else { 0 },
+                            read_bank: read_bank as u32,
+                            write_bank: write_bank as u32,
+                        };
+                        enc.pso(&self.psos.gdp_conv_spec);
+                        enc.bytes(&csa, 5);
                         enc.dispatch((GDP_CH.div_ceil(256), 1, 1), 256);
                         enc.barrier();
                     } else {
-                        enc.pso(&self.psos.gdp_conv_prefill);
-                        enc.bytes(&ca, 5);
-                        enc.dispatch((GDP_CH.div_ceil(256), m.div_ceil(16), 1), 256);
-                        enc.barrier();
+                        let ca = GdpConvArgs {
+                            v_off: self.sc.gdp_v,
+                            k_off: self.sc.gdp_k,
+                            q_off: self.sc.gdp_q,
+                            a_off: self.sc.gdp_a,
+                            b_off: self.sc.gdp_b,
+                            conv_out_off: self.sc.gdp_conv_out,
+                            decay_off: self.sc.gdp_decay,
+                            beta_off: self.sc.gdp_beta,
+                            conv_w_off, dt_off, alog_off,
+                            slot_idx: dense_slot,
+                            m_tokens: m as u32,
+                        };
+                        if m == 1 {
+                            enc.pso(&self.psos.gdp_conv_m1);
+                            enc.bytes(&ca, 5);
+                            enc.dispatch((GDP_CH.div_ceil(256), 1, 1), 256);
+                            enc.barrier();
+                        } else {
+                            enc.pso(&self.psos.gdp_conv_prefill);
+                            enc.bytes(&ca, 5);
+                            enc.dispatch((GDP_CH.div_ceil(256), m.div_ceil(16), 1), 256);
+                            enc.barrier();
 
-                        enc.pso(&self.psos.gdp_conv_save);
-                        enc.bytes(&ca, 5);
-                        enc.dispatch((GDP_CH.div_ceil(256), 1, 1), 256);
+                            enc.pso(&self.psos.gdp_conv_save);
+                            enc.bytes(&ca, 5);
+                            enc.dispatch((GDP_CH.div_ceil(256), 1, 1), 256);
+                        }
                     }
                 }
 
-                // Register-resident Householder-3 GDP Recurrence
+                // Register-resident Householder-3 GDP Recurrence (+ 1-slot ping-pong rs_replay!)
                 let ra = GdpRecArgs {
                     conv_out_off: self.sc.gdp_conv_out,
                     decay_off: self.sc.gdp_decay,
@@ -1352,6 +2091,9 @@ impl DoryEngine {
                     out_off: self.sc.gdp_rec_out,
                     slot_idx: dense_slot,
                     m_tokens: m as u32,
+                    replay_n: replay_n as u32,
+                    save_snaps: if save_snaps { 1 } else { 0 },
+                    read_bank: read_bank as u32,
                 };
                 enc.pso(&self.psos.gdp_rec);
                 enc.bytes(&ra, 5);
@@ -1412,25 +2154,26 @@ impl DoryEngine {
                 }
 
                 let scale = 1.0f32 / (ATTN_HD as f32).sqrt();
-                if m == 1 && (pos0 + 1) > 128 {
+                if m <= MAX_VERIFY_M && (pos0 + m) > 128 {
                     let ssa = SdpaSplitArgs {
                         q_off: self.sc.attn_q,
                         part_off: self.sc.attn_part,
                         out_off: self.sc.attn_out,
+                        out_h_off: if use_mt { self.sc.attn_out_h } else { 0 },
                         kv_off_lo: kv_off_elems as u32,
                         kv_off_hi: (kv_off_elems >> 32) as u32,
                         kv_cap: self.kv_cap as u32,
-                        k_end: (pos0 + 1) as u32,
+                        pos0: pos0 as u32,
                         scale,
                     };
                     enc.pso(&self.psos.sdpa_splitk);
                     enc.bytes(&ssa, 5);
-                    enc.dispatch((ATTN_NKV, SPLITS, 1), 32);
+                    enc.dispatch((ATTN_NKV, SPLITS, m), 32);
                     enc.barrier();
 
                     enc.pso(&self.psos.sdpa_reduce);
                     enc.bytes(&ssa, 5);
-                    enc.dispatch((ATTN_NQ, 1, 1), 32);
+                    enc.dispatch((ATTN_NQ, m, 1), 32);
                     enc.barrier();
                 } else {
                     let sa = SdpaArgs {
@@ -1445,7 +2188,7 @@ impl DoryEngine {
                     };
                     enc.pso(&self.psos.sdpa);
                     enc.bytes(&sa, 5);
-                    enc.dispatch((ATTN_NQ, m, 1), 32);
+                    enc.dispatch((ATTN_NKV, m, 1), 32);
                     enc.barrier();
                 }
 
@@ -1515,6 +2258,12 @@ impl DoryEngine {
         if !(1..=MAX_LOOPS).contains(&num_loops) {
             return Err(format!("num_loops must be 1..={MAX_LOOPS}"));
         }
+        if self.pos > 0 && num_loops != self.active_loops {
+            return Err(format!("cannot switch num_loops from {} to {num_loops} mid-context (pos={}); call reset_all() first", self.active_loops, self.pos));
+        }
+        if self.pending_replay_n > 0 && (self.pending_loops != num_loops || tokens.len() > MAX_VERIFY_M) {
+            self.flush_pending_gdp()?;
+        }
         self.active_loops = num_loops;
         self.try_ensure_kv_cap(self.pos + tokens.len())?;
 
@@ -1522,7 +2271,8 @@ impl DoryEngine {
         while idx < tokens.len() {
             let chunk = &tokens[idx..(idx + MAX_BATCH).min(tokens.len())];
             let is_last = idx + chunk.len() == tokens.len();
-            self.forward_chunk(chunk, num_loops, compute_logits && is_last, false)?;
+            let mode = if compute_logits && is_last { LogitMode::LastOnly } else { LogitMode::None };
+            self.forward_chunk(chunk, num_loops, mode, false, false)?;
             idx += chunk.len();
         }
         Ok(unsafe { std::slice::from_raw_parts(self.l_buf.contents().as_ptr() as *const f32, VOCAB) })
@@ -1540,6 +2290,12 @@ impl DoryEngine {
         if !(1..=MAX_LOOPS).contains(&num_loops) {
             return Err(format!("num_loops must be 1..={MAX_LOOPS}"));
         }
+        if self.pos > 0 && num_loops != self.active_loops {
+            return Err(format!("cannot switch num_loops from {} to {num_loops} mid-context (pos={}); call reset_all() first", self.active_loops, self.pos));
+        }
+        if self.pending_replay_n > 0 && (self.pending_loops != num_loops || tokens.len() > MAX_VERIFY_M) {
+            self.flush_pending_gdp()?;
+        }
         self.active_loops = num_loops;
         self.try_ensure_kv_cap(self.pos + tokens.len())?;
 
@@ -1547,10 +2303,251 @@ impl DoryEngine {
         while idx < tokens.len() {
             let chunk = &tokens[idx..(idx + MAX_BATCH).min(tokens.len())];
             let is_last = idx + chunk.len() == tokens.len();
-            self.forward_chunk(chunk, num_loops, is_last, is_last)?;
+            let mode = if is_last { LogitMode::LastArgmax } else { LogitMode::None };
+            self.forward_chunk(chunk, num_loops, mode, false, false)?;
             idx += chunk.len();
         }
         Ok(unsafe { *(self.toks_buf.contents().as_ptr() as *const u32).add(1) })
+    }
+
+    /// All-row M=1..16 target verification pass: computes logits for ALL M rows into `l_buf[0..M*VOCAB]`
+    /// and (when `gpu_argmax` is true) returns the M deterministic GPU argmax token IDs.
+    pub fn try_verify_chunk(&mut self, tokens: &[u32], num_loops: usize, gpu_argmax: bool) -> Result<Vec<u32>, String> {
+        let m = tokens.len();
+        if m == 0 || m > MAX_VERIFY_M {
+            return Err(format!("verify chunk len {m} must be in 1..={MAX_VERIFY_M}"));
+        }
+        if tokens.iter().any(|&t| (t as usize) >= VOCAB) {
+            return Err(format!("token id out of vocab range 0..{VOCAB}"));
+        }
+        if !(1..=MAX_LOOPS).contains(&num_loops) {
+            return Err(format!("num_loops must be 1..={MAX_LOOPS}"));
+        }
+        if self.pos > 0 && num_loops != self.active_loops {
+            return Err(format!("cannot switch num_loops from {} to {num_loops} mid-context (pos={}); call reset_all() first", self.active_loops, self.pos));
+        }
+        if self.pending_replay_n > 0 && self.pending_loops != num_loops {
+            self.flush_pending_gdp()?;
+        }
+        self.active_loops = num_loops;
+        self.try_ensure_kv_cap(self.pos + m)?;
+        self.forward_chunk(tokens, num_loops, LogitMode::AllRows { gpu_argmax }, false, false)?;
+        if gpu_argmax {
+            let mut out = vec![0u32; m];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (self.toks_buf.contents().as_ptr() as *const u32).add(MAX_VERIFY_M),
+                    out.as_mut_ptr(),
+                    m,
+                );
+            }
+            Ok(out)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Read FP32 logits for row `row` (0..MAX_VERIFY_M) after `try_verify_chunk`.
+    pub fn logits_row(&self, row: usize) -> &[f32] {
+        assert!(row < MAX_VERIFY_M, "row {row} >= MAX_VERIFY_M");
+        unsafe {
+            std::slice::from_raw_parts(
+                (self.l_buf.contents().as_ptr() as *const f32).add(row * VOCAB),
+                VOCAB,
+            )
+        }
+    }
+
+    /// Snapshot ONLY the exact active GDP + conv slots for `num_loops` (handles non-contiguous slots!).
+    pub fn snapshot_state(&mut self, num_loops: usize) -> DoryStateSnapshot {
+        self.flush_pending_gdp().expect("flush_pending_gdp failed before snapshot_state");
+        let slot_ids = self.gdp_slot_ids_for_loops(num_loops);
+        let dense_slots: Vec<usize> = slot_ids.iter().map(|sid| self.gdp_slot_to_dense[sid] as usize).collect();
+        let n_slots = dense_slots.len();
+        let conv_stride = 3 * GDP_CH;
+        let mut gdp_ssm = vec![0f32; n_slots * GDP_SLOT_ELEMS];
+        let mut gdp_conv = vec![0f32; n_slots * conv_stride];
+        let ssm_ptr = self.gdp_ssm_buf.contents().as_ptr() as *const f32;
+        let conv_ptr = self.gdp_conv_buf.contents().as_ptr() as *const f32;
+        for (i, &dense) in dense_slots.iter().enumerate() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ssm_ptr.add(dense * GDP_SLOT_ELEMS),
+                    gdp_ssm.as_mut_ptr().add(i * GDP_SLOT_ELEMS),
+                    GDP_SLOT_ELEMS,
+                );
+                std::ptr::copy_nonoverlapping(
+                    conv_ptr.add(dense * conv_stride),
+                    gdp_conv.as_mut_ptr().add(i * conv_stride),
+                    conv_stride,
+                );
+            }
+        }
+        DoryStateSnapshot { pos: self.pos, num_loops, dense_slots, gdp_ssm, gdp_conv }
+    }
+
+    /// Restore an exact GDP + conv + KV-pos snapshot.
+    pub fn restore_state(&mut self, snap: &DoryStateSnapshot) {
+        self.pos = snap.pos;
+        self.active_loops = snap.num_loops;
+        self.pending_replay_n = 0;
+        let conv_stride = 3 * GDP_CH;
+        let ssm_ptr = self.gdp_ssm_buf.contents().as_ptr() as *mut f32;
+        let conv_ptr = self.gdp_conv_buf.contents().as_ptr() as *mut f32;
+        for (i, &dense) in snap.dense_slots.iter().enumerate() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    snap.gdp_ssm.as_ptr().add(i * GDP_SLOT_ELEMS),
+                    ssm_ptr.add(dense * GDP_SLOT_ELEMS),
+                    GDP_SLOT_ELEMS,
+                );
+                std::ptr::copy_nonoverlapping(
+                    snap.gdp_conv.as_ptr().add(i * conv_stride),
+                    conv_ptr.add(dense * conv_stride),
+                    conv_stride,
+                );
+            }
+        }
+    }
+
+    /// Transactional greedy speculative verification oracle (Step 1: snapshot + exact prefix commit).
+    /// Returns `(emitted_tokens, n_accepted_drafts)` where `emitted_tokens.len() == n_accepted_drafts + 1`
+    /// and the engine state is cleanly committed at `pos0 + n_accepted_drafts + 1`.
+    pub fn verify_greedy_snapshot(&mut self, anchor_tok: u32, draft_toks: &[u32], num_loops: usize) -> Result<(Vec<u32>, usize), String> {
+        let k = draft_toks.len();
+        let m = 1 + k;
+        assert!(m <= MAX_VERIFY_M, "verify block {m} > MAX_VERIFY_M");
+        if self.pos > 0 && num_loops != self.active_loops {
+            return Err(format!("cannot switch num_loops from {} to {num_loops} mid-context", self.active_loops));
+        }
+        let snap = self.snapshot_state(num_loops);
+        let mut cand = Vec::with_capacity(m);
+        cand.push(anchor_tok);
+        cand.extend_from_slice(draft_toks);
+
+        // Defer draft-ring ingestion until accepted prefix is known (Astra P1 fix!)
+        self.active_loops = num_loops;
+        self.try_ensure_kv_cap(self.pos + m)?;
+        self.forward_chunk(&cand, num_loops, LogitMode::AllRows { gpu_argmax: true }, false, true)?;
+        let mut target_toks = vec![0u32; m];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (self.toks_buf.contents().as_ptr() as *const u32).add(MAX_VERIFY_M),
+                target_toks.as_mut_ptr(),
+                m,
+            );
+        }
+        let mut accepted = 0usize;
+        while accepted < k && draft_toks[accepted] == target_toks[accepted] {
+            accepted += 1;
+        }
+        let emitted = target_toks[..=accepted].to_vec();
+        if accepted < k {
+            // Partial or zero accept: roll back GDP+conv+pos to pre-verify snapshot and replay ONLY committed prefix!
+            self.restore_state(&snap);
+            self.forward_chunk(&cand[..=accepted], num_loops, LogitMode::None, false, false)?;
+        } else if self.draft_loaded && num_loops == 2 {
+            self.draft_pending_taps = m;
+        }
+        Ok((emitted, accepted))
+    }
+
+    /// Zero-snapshot 1-slot ping-pong `rs_replay` greedy speculative verifier (Step 2, harvested from qwen4-metal!).
+    /// ZERO 30 MiB snapshot copies, ZERO replay forward pass on partial accept.
+    pub fn verify_greedy_rs_replay(&mut self, anchor_tok: u32, draft_toks: &[u32], num_loops: usize) -> Result<(Vec<u32>, usize), String> {
+        if draft_toks.is_empty() {
+            let nxt = self.try_forward_greedy(&[anchor_tok], num_loops)?;
+            return Ok((vec![nxt], 0));
+        }
+        let k = draft_toks.len();
+        let m = 1 + k;
+        if m > MAX_VERIFY_M {
+            return Err(format!("rs_replay block {m} > MAX_VERIFY_M"));
+        }
+        if (anchor_tok as usize) >= VOCAB || draft_toks.iter().any(|&t| (t as usize) >= VOCAB) {
+            return Err(format!("token id out of vocab range 0..{VOCAB}"));
+        }
+        if !(1..=MAX_LOOPS).contains(&num_loops) {
+            return Err(format!("num_loops must be 1..={MAX_LOOPS}"));
+        }
+        if self.pos > 0 && num_loops != self.active_loops {
+            return Err(format!("cannot switch num_loops from {} to {num_loops} mid-context", self.active_loops));
+        }
+        self.ensure_spec_bufs()?;
+        if self.pending_replay_n > 0 && self.pending_loops != num_loops {
+            self.flush_pending_gdp()?;
+        }
+        self.active_loops = num_loops;
+        self.try_ensure_kv_cap(self.pos + m)?;
+
+        let mut cand = Vec::with_capacity(m);
+        cand.push(anchor_tok);
+        cand.extend_from_slice(draft_toks);
+
+        let write_bank = 1 - self.pending_bank;
+        self.forward_chunk(&cand, num_loops, LogitMode::AllRows { gpu_argmax: true }, true, false)?;
+
+        let mut target_toks = vec![0u32; m];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (self.toks_buf.contents().as_ptr() as *const u32).add(MAX_VERIFY_M),
+                target_toks.as_mut_ptr(),
+                m,
+            );
+        }
+
+        let mut accepted = 0usize;
+        while accepted < k && draft_toks[accepted] == target_toks[accepted] {
+            accepted += 1;
+        }
+        let n_commit = accepted + 1;
+        self.pending_bank = write_bank;
+        self.pending_replay_n = n_commit;
+        self.pending_loops = num_loops;
+        self.pos += n_commit;
+        if self.draft_loaded && num_loops == 2 {
+            self.draft_pending_taps = n_commit;
+        }
+
+        Ok((target_toks[..=accepted].to_vec(), accepted))
+    }
+
+    #[inline]
+    fn enc_lm_head_all_rows(&self, enc: &Enc, m: usize) {
+        if m == 1 {
+            self.enc_gemv_m1_fast(enc, self.lm_head, self.sc.norm, 0, 0, false, 0, true);
+            return;
+        }
+        let w = self.lm_head;
+        let use_mt = m >= 5;
+        let args = GemmArgs {
+            w_lo: w.off as u32,
+            w_hi: (w.off >> 32) as u32,
+            row_bytes: w.row_bytes,
+            ty: w.ty,
+            in_off: if use_mt { self.sc.norm_h } else { self.sc.norm },
+            out_off: 0,
+            rows: w.rows,
+            cols: w.cols,
+            m_total: m as u32,
+            add_to_out: 0,
+        };
+        if use_mt {
+            let pso = match w.ty {
+                T_BF16 => &self.psos.lm_mt16_bf16,
+                T_Q8_0 => &self.psos.lm_mt16_q8,
+                crate::gguf::T_Q6_K => &self.psos.lm_mt16_q6k,
+                T_Q4_K => &self.psos.lm_mt16_q4k,
+                _ => panic!("unsupported lm_head ty {}", w.ty),
+            };
+            enc.pso(pso);
+            enc.bytes(&args, 5);
+            enc.dispatch(((w.rows as usize).div_ceil(32), m.div_ceil(16), 1), 128);
+        } else {
+            enc.pso(&self.psos.lm_gemv_m[m - 1]);
+            enc.bytes(&args, 5);
+            enc.dispatch(((w.rows as usize).div_ceil(4), 1, 1), 128);
+        }
     }
 
     /// Measure true hardware GPU execution time (GPUStartTime..GPUEndTime) vs CPU encoding time!
@@ -1577,7 +2574,7 @@ impl DoryEngine {
             self.bind_all_bufs(&enc);
             let ea = EmbedArgs { emb_lo: self.embed.off as u32, emb_hi: (self.embed.off >> 32) as u32, row_bytes: self.embed.row_bytes, ty: self.embed.ty, out_off: self.sc.h };
             enc.pso(&self.psos.embed); enc.bytes(&ea, 5); enc.dispatch((1, 1, 1), 256); enc.barrier();
-            for li in 0..N_INPUT { self.enc_layer(&enc, li, None, li as u32, self.sc.h, 1, pos0, num_loops); }
+            for li in 0..N_INPUT { self.enc_layer(&enc, li, None, li as u32, self.sc.h, 1, pos0, num_loops, 0, false, 0, 1); }
             let c1 = CopyArgs { src_off: self.sc.h, dst_off: self.sc.input_h, n_total: H as u32 };
             let c2 = CopyArgs { src_off: self.sc.h, dst_off: self.sc.state, n_total: H as u32 };
             enc.pso(&self.psos.copy_f32);
@@ -1589,12 +2586,12 @@ impl DoryEngine {
                 let sea = SeamEntryArgs { state_off: self.sc.state, input_h_off: self.sc.input_h, entry_off: self.sc.entry, entry_h_off: 0, x_off: self.sc.h, norm_w_off: self.seam_entry_norm_off, eg1_off: sm.eg1, eb_off: sm.eb, imix_off: sm.imix, loop_idx: lp as u32, eps: self.eps };
                 enc.pso(&self.psos.seam_entry); enc.bytes(&sea, 5); enc.dispatch((1, 1, 1), 256); enc.barrier();
                 let slot_off = (lp * N_LAYERS) as u32;
-                for li in N_INPUT..(N_INPUT + N_RECURRENT) { self.enc_layer(&enc, li, Some(lp), li as u32 + slot_off, self.sc.h, 1, pos0, num_loops); }
+                for li in N_INPUT..(N_INPUT + N_RECURRENT) { self.enc_layer(&enc, li, Some(lp), li as u32 + slot_off, self.sc.h, 1, pos0, num_loops, 0, false, 0, 1); }
                 self.enc_linear(&enc, self.state_proj, self.sc.entry, 0, self.sc.proj_entry, 1, false); enc.barrier();
                 let lea = LoopExitArgs { state_off: self.sc.state, x_off: self.sc.h, proj_off: self.sc.proj_entry, proj_bias_off: self.state_proj_bias_off, base_alpha_off: self.state_base_alpha_off, exit_gate_off: sm.exit_gate, m_tokens: 1 };
                 enc.pso(&self.psos.loop_exit); enc.bytes(&lea, 5); enc.dispatch((H.div_ceil(256), 1, 1), 256); enc.barrier();
             }
-            for li in (N_INPUT + N_RECURRENT)..N_LAYERS { self.enc_layer(&enc, li, Some(num_loops), li as u32, self.sc.state, 1, pos0, num_loops); }
+            for li in (N_INPUT + N_RECURRENT)..N_LAYERS { self.enc_layer(&enc, li, Some(num_loops), li as u32, self.sc.state, 1, pos0, num_loops, 0, false, 0, 1); }
             let nfa = NormModArgs { in_off: self.sc.state, out_off: self.sc.norm, out_h_off: 0, w_off: self.norm_f_off, gamma1_off: 0, beta_off: 0, has_cond: 0, eps: self.eps };
             enc.pso(&self.psos.rmsnorm_mod); enc.bytes(&nfa, 5); enc.dispatch((1, 1, 1), 256); enc.barrier();
             self.enc_gemv_m1_fast(&enc, self.lm_head, self.sc.norm, 0, 0, false, 0, true);
@@ -1617,7 +2614,7 @@ impl DoryEngine {
                 let cb = self.gpu.cmd(); let enc = Enc::new(&cb); self.bind_all_bufs(&enc);
                 let ea = EmbedArgs { emb_lo: self.embed.off as u32, emb_hi: (self.embed.off >> 32) as u32, row_bytes: self.embed.row_bytes, ty: self.embed.ty, out_off: self.sc.h };
                 enc.pso(&self.psos.embed); enc.bytes(&ea, 5); enc.dispatch((1, 1, 1), 256); enc.barrier();
-                for li in 0..N_INPUT { self.enc_layer(&enc, li, None, li as u32, self.sc.h, 1, pos0, num_loops); }
+                for li in 0..N_INPUT { self.enc_layer(&enc, li, None, li as u32, self.sc.h, 1, pos0, num_loops, 0, false, 0, 1); }
                 let c1 = CopyArgs { src_off: self.sc.h, dst_off: self.sc.input_h, n_total: H as u32 };
                 let c2 = CopyArgs { src_off: self.sc.h, dst_off: self.sc.state, n_total: H as u32 };
                 enc.pso(&self.psos.copy_f32); enc.bytes(&c1, 5); enc.dispatch((H.div_ceil(256), 1, 1), 256); enc.bytes(&c2, 5); enc.dispatch((H.div_ceil(256), 1, 1), 256);
@@ -1632,7 +2629,7 @@ impl DoryEngine {
                     let sea = SeamEntryArgs { state_off: self.sc.state, input_h_off: self.sc.input_h, entry_off: self.sc.entry, entry_h_off: 0, x_off: self.sc.h, norm_w_off: self.seam_entry_norm_off, eg1_off: sm.eg1, eb_off: sm.eb, imix_off: sm.imix, loop_idx: lp as u32, eps: self.eps };
                     enc.pso(&self.psos.seam_entry); enc.bytes(&sea, 5); enc.dispatch((1, 1, 1), 256); enc.barrier();
                     let slot_off = (lp * N_LAYERS) as u32;
-                    for li in N_INPUT..(N_INPUT + N_RECURRENT) { self.enc_layer(&enc, li, Some(lp), li as u32 + slot_off, self.sc.h, 1, pos0, num_loops); }
+                    for li in N_INPUT..(N_INPUT + N_RECURRENT) { self.enc_layer(&enc, li, Some(lp), li as u32 + slot_off, self.sc.h, 1, pos0, num_loops, 0, false, 0, 1); }
                     self.enc_linear(&enc, self.state_proj, self.sc.entry, 0, self.sc.proj_entry, 1, false); enc.barrier();
                     let lea = LoopExitArgs { state_off: self.sc.state, x_off: self.sc.h, proj_off: self.sc.proj_entry, proj_bias_off: self.state_proj_bias_off, base_alpha_off: self.state_base_alpha_off, exit_gate_off: sm.exit_gate, m_tokens: 1 };
                     enc.pso(&self.psos.loop_exit); enc.bytes(&lea, 5); enc.dispatch((H.div_ceil(256), 1, 1), 256); enc.barrier();
@@ -1643,7 +2640,7 @@ impl DoryEngine {
             // 3. output14
             {
                 let cb = self.gpu.cmd(); let enc = Enc::new(&cb); self.bind_all_bufs(&enc);
-                for li in (N_INPUT + N_RECURRENT)..N_LAYERS { self.enc_layer(&enc, li, Some(num_loops), li as u32, self.sc.state, 1, pos0, num_loops); }
+                for li in (N_INPUT + N_RECURRENT)..N_LAYERS { self.enc_layer(&enc, li, Some(num_loops), li as u32, self.sc.state, 1, pos0, num_loops, 0, false, 0, 1); }
                 enc.end(); cb.commit(); let _ = try_wait_ok(&cb, "p_out");
                 t_out_gpu += cb.GPUEndTime() - cb.GPUStartTime();
             }
@@ -1675,10 +2672,13 @@ impl DoryEngine {
         self.try_forward(tokens, num_loops, compute_logits).expect("dory forward failed")
     }
 
-    fn forward_chunk(&mut self, chunk: &[u32], num_loops: usize, compute_logits: bool, gpu_argmax: bool) -> Result<(), String> {
+    fn forward_chunk(&mut self, chunk: &[u32], num_loops: usize, logit_mode: LogitMode, save_snaps: bool, skip_tap_commit: bool) -> Result<(), String> {
         let m = chunk.len();
         let pos0 = self.pos;
         let use_mt = m >= 5;
+        let replay_n = self.pending_replay_n;
+        let read_bank = self.pending_bank;
+        let write_bank = 1 - read_bank;
 
         unsafe {
             std::ptr::copy_nonoverlapping(chunk.as_ptr(), self.toks_buf.contents().as_ptr() as *mut u32, m);
@@ -1687,6 +2687,13 @@ impl DoryEngine {
         let cb = self.gpu.cmd();
         let enc = Enc::new(&cb);
         self.bind_all_bufs(&enc);
+
+        // Astra P0 fix: commit ANY pending accepted taps from previous verify BEFORE `taps_tmp` is overwritten!
+        if self.draft_loaded && self.draft_pending_taps > 0 {
+            let pending = self.draft_pending_taps;
+            self.draft_pending_taps = 0;
+            self.enc_commit_draft_taps(&enc, 0, pending);
+        }
 
         // 1. Embedding -> A_H
         let ea = EmbedArgs {
@@ -1702,8 +2709,13 @@ impl DoryEngine {
         enc.barrier();
 
         // 2. Input layers 0..14 (in-place on A_H)
+        let cap_taps = self.draft_loaded && num_loops == 2;
         for li in 0..N_INPUT {
-            self.enc_layer(&enc, li, None, li as u32, self.sc.h, m, pos0, num_loops);
+            self.enc_layer(&enc, li, None, li as u32, self.sc.h, m, pos0, num_loops, replay_n, save_snaps, read_bank, write_bank);
+            if cap_taps && li == 11 {
+                let tc = TapCapArgs { src_off: self.sc.h, dst_off: self.dsc.taps_tmp, tap_idx: 0 };
+                enc.pso(&self.psos.tap_capture); enc.bytes(&tc, 5); enc.dispatch((H / 256, m, 1), 256); enc.barrier();
+            }
         }
 
         // Save input_h = h and state = h
@@ -1739,7 +2751,11 @@ impl DoryEngine {
 
             let slot_off = (lp * N_LAYERS) as u32;
             for li in N_INPUT..(N_INPUT + N_RECURRENT) {
-                self.enc_layer(&enc, li, Some(lp), li as u32 + slot_off, self.sc.h, m, pos0, num_loops);
+                self.enc_layer(&enc, li, Some(lp), li as u32 + slot_off, self.sc.h, m, pos0, num_loops, replay_n, save_snaps, read_bank, write_bank);
+                if cap_taps && li == 37 && lp < 2 {
+                    let tc = TapCapArgs { src_off: self.sc.h, dst_off: self.dsc.taps_tmp, tap_idx: (1 + lp) as u32 };
+                    enc.pso(&self.psos.tap_capture); enc.bytes(&tc, 5); enc.dispatch((H / 256, m, 1), 256); enc.barrier();
+                }
             }
 
             // StateUpdate(state, x=A_H, entry=A_ENTRY) + LoopSeam.exit
@@ -1763,45 +2779,95 @@ impl DoryEngine {
 
         // 4. Output layers 38..52 on A_STATE with conds[K]
         for li in (N_INPUT + N_RECURRENT)..N_LAYERS {
-            self.enc_layer(&enc, li, Some(num_loops), li as u32, self.sc.state, m, pos0, num_loops);
+            self.enc_layer(&enc, li, Some(num_loops), li as u32, self.sc.state, m, pos0, num_loops, replay_n, save_snaps, read_bank, write_bank);
+            if cap_taps && li == 50 {
+                let tc = TapCapArgs { src_off: self.sc.state, dst_off: self.dsc.taps_tmp, tap_idx: 3 };
+                enc.pso(&self.psos.tap_capture); enc.bytes(&tc, 5); enc.dispatch((H / 256, m, 1), 256); enc.barrier();
+            }
         }
 
-        // 5. Final RMSNorm + LM Head on LAST token only (when compute_logits)
-        if compute_logits {
-            let last_in = self.sc.state + ((m - 1) * H) as u32;
-            let nfa = NormModArgs {
-                in_off: last_in,
-                out_off: self.sc.norm,
-                out_h_off: 0,
-                w_off: self.norm_f_off,
-                gamma1_off: 0,
-                beta_off: 0,
-                has_cond: 0,
-                eps: self.eps,
-            };
-            enc.pso(&self.psos.rmsnorm_mod);
-            enc.bytes(&nfa, 5);
-            enc.dispatch((1, 1, 1), 256);
-            enc.barrier();
-
-            self.enc_gemv_m1_fast(&enc, self.lm_head, self.sc.norm, 0, 0, false, 0, true);
-            if gpu_argmax {
-                let aa = ArgmaxArgs { val_off: self.sc.argmax_val, idx_off: self.sc.argmax_idx };
-                enc.barrier();
-                enc.pso(&self.psos.argmax_s1);
-                enc.bytes(&aa, 5);
-                enc.dispatch((256, 1, 1), 256);
-                enc.barrier();
-                enc.pso(&self.psos.argmax_s2);
-                enc.bytes(&aa, 5);
+        // 5. Final RMSNorm + LM Head (+ optional GPU Argmax)
+        match logit_mode {
+            LogitMode::None => {}
+            LogitMode::LastOnly | LogitMode::LastArgmax => {
+                let last_in = self.sc.state + ((m - 1) * H) as u32;
+                let nfa = NormModArgs {
+                    in_off: last_in,
+                    out_off: self.sc.norm,
+                    out_h_off: 0,
+                    w_off: self.norm_f_off,
+                    gamma1_off: 0,
+                    beta_off: 0,
+                    has_cond: 0,
+                    eps: self.eps,
+                };
+                enc.pso(&self.psos.rmsnorm_mod);
+                enc.bytes(&nfa, 5);
                 enc.dispatch((1, 1, 1), 256);
+                enc.barrier();
+
+                self.enc_gemv_m1_fast(&enc, self.lm_head, self.sc.norm, 0, 0, false, 0, true);
+                if logit_mode == LogitMode::LastArgmax {
+                    let aa = ArgmaxArgs { val_off: self.sc.argmax_val, idx_off: self.sc.argmax_idx };
+                    enc.barrier();
+                    enc.pso(&self.psos.argmax_s1);
+                    enc.bytes(&aa, 5);
+                    enc.dispatch((256, 1, 1), 256);
+                    enc.barrier();
+                    enc.pso(&self.psos.argmax_s2);
+                    enc.bytes(&aa, 5);
+                    enc.dispatch((1, 1, 1), 256);
+                }
             }
+            LogitMode::AllRows { gpu_argmax } => {
+                let nfa = NormModArgs {
+                    in_off: self.sc.state,
+                    out_off: self.sc.norm,
+                    out_h_off: if use_mt { self.sc.norm_h } else { 0 },
+                    w_off: self.norm_f_off,
+                    gamma1_off: 0,
+                    beta_off: 0,
+                    has_cond: 0,
+                    eps: self.eps,
+                };
+                enc.pso(&self.psos.rmsnorm_mod);
+                enc.bytes(&nfa, 5);
+                enc.dispatch((m, 1, 1), 256);
+                enc.barrier();
+
+                self.enc_lm_head_all_rows(&enc, m);
+                if gpu_argmax {
+                    let ara = ArgmaxRowsArgs {
+                        val_off: self.sc.argmax_val,
+                        idx_off: self.sc.argmax_idx,
+                        out_tok_off: MAX_VERIFY_M as u32,
+                    };
+                    enc.barrier();
+                    enc.pso(&self.psos.argmax_rows_s1);
+                    enc.bytes(&ara, 5);
+                    enc.dispatch((256, m, 1), 256);
+                    enc.barrier();
+                    enc.pso(&self.psos.argmax_rows_s2);
+                    enc.bytes(&ara, 5);
+                    enc.dispatch((1, m, 1), 256);
+                }
+            }
+        }
+
+        if cap_taps && !save_snaps && !skip_tap_commit {
+            // Immediately ingest committed chunk's post-GDP taps into drafter's circular ring!
+            let keep = m.min(DRAFT_CTX_CAP);
+            self.enc_commit_draft_taps(&enc, m - keep, keep);
         }
 
         enc.end();
         cb.commit();
         try_wait_ok(&cb, "dory_forward_chunk")?;
-        self.pos += m;
+        if !save_snaps {
+            self.pending_replay_n = 0;
+            self.draft_pending_taps = 0;
+            self.pos += m;
+        }
         Ok(())
     }
 }

@@ -4,12 +4,7 @@ Convert SimeronAI/Marlin-4B-Dory (HuggingFace safetensors + tokenizer.json)
 to a single zero-copy GGUF v3 file for `dory-metal`.
 
 Modes:
-  --quant bf16        : 100% exact BF16 weights (~7.68 GiB, Step-1 parity reference)
-  --quant q4k_hybrid  : Astra-audited conservative hybrid (~3.16 GiB):
-                        - BF16: norms, conv1d, A_log, dt_bias, a_proj, b_proj,
-                                loop_conditioner, loop_conditioning.*, loop_seam.*, state_update.*
-                        - Q8_0: GDP q_proj/k_proj/v_proj, embed_tokens, lm_head
-                        - Q4_K: MLP up_proj/down_proj, GDP z_proj/out_proj, Attention q/k/v/o_proj
+  --quant bf16 : 100% exact BF16 reference weights (~7.67 GiB; use Rust `dory-metal convert --quant q8_0` for Q8_0)
 """
 
 from __future__ import annotations
@@ -235,7 +230,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--quant", choices=["bf16", "q4k_hybrid"], default="bf16")
+    ap.add_argument("--quant", choices=["bf16"], default="bf16")
     args = ap.parse_args()
 
     t0 = time.perf_counter()

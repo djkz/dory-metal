@@ -9,6 +9,7 @@
 use crate::cartridge::{hex_digest, resolve_safe_cart_path, DoryCartridge};
 use crate::convert::{parse_json_checked, JVal};
 use crate::engine::{DoryEngine, MAX_LOOPS};
+use crate::spec::{AdaptiveK, DualSamDrafter};
 use crate::tokenizer::Tokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -201,6 +202,151 @@ pub fn try_generate_tokens(
         println!();
     }
     Ok((out, prefill_s, decode_s))
+}
+
+pub struct SpecStats {
+    pub spec_rounds: usize,
+    pub scalar_steps: usize,
+    pub total_drafted: usize,
+    pub total_accepted: usize,
+}
+
+fn stream_token_utf8(tok: &Tokenizer, tid: u32, pending_utf8: &mut Vec<u8>) {
+    pending_utf8.extend_from_slice(&tok.decode_bytes(tid, true));
+    loop {
+        match std::str::from_utf8(pending_utf8) {
+            Ok(s) => {
+                if !s.is_empty() {
+                    print!("{s}");
+                    let _ = std::io::stdout().flush();
+                }
+                pending_utf8.clear();
+                break;
+            }
+            Err(e) => {
+                let valid_up_to = e.valid_up_to();
+                if valid_up_to > 0 {
+                    let s = std::str::from_utf8(&pending_utf8[..valid_up_to]).unwrap();
+                    print!("{s}");
+                    let _ = std::io::stdout().flush();
+                    pending_utf8.drain(..valid_up_to);
+                }
+                if let Some(err_len) = e.error_len() {
+                    print!("\u{FFFD}");
+                    let _ = std::io::stdout().flush();
+                    pending_utf8.drain(..err_len);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Greedy speculative decode using DualSAM prompt/output lookup + optional neural `DoryDraftV1`
+/// + 1-slot ping-pong `rs_replay` target verification.
+/// Precision note: `M <= 4` (`max_draft_k <= 3`) uses FP32-activation GEMV matching scalar precision (`~1e-4`),
+/// while `M = 5..16` uses FP16-input Metal 4 Neural Accelerators (`~1e-2` logit tolerance).
+/// NEVER indexes cartridge source documents (indexes ONLY `prompt_ids` + committed outputs).
+pub fn try_generate_tokens_lookup_spec(
+    eng: &mut DoryEngine,
+    tok: &Tokenizer,
+    prompt_ids: &[u32],
+    num_loops: usize,
+    max_tokens: Option<usize>,
+    max_draft_k: usize,
+    stream_stdout: bool,
+) -> Result<(Vec<u32>, f64, f64, SpecStats), String> {
+    let t_pre = Instant::now();
+    let mut next_tok = eng.try_forward_greedy(prompt_ids, num_loops)?;
+    let prefill_s = t_pre.elapsed().as_secs_f64();
+
+    let mut sam = DualSamDrafter::new(prompt_ids, 2);
+    let mut adapt_sam = AdaptiveK::new(3.min(max_draft_k), max_draft_k);
+    let mut adapt_neural = AdaptiveK::new(3.min(crate::draft::DRAFT_SLOTS), crate::draft::DRAFT_SLOTS.min(max_draft_k));
+    let limit = max_tokens.unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    let mut pending_utf8 = Vec::new();
+    let mut scalar_steps = 0usize;
+
+    let t_dec = Instant::now();
+    while out.len() < limit {
+        if tok.is_stop(next_tok) {
+            break;
+        }
+        out.push(next_tok);
+        if stream_stdout {
+            stream_token_utf8(tok, next_tok, &mut pending_utf8);
+        }
+        if out.len() >= limit {
+            break;
+        }
+
+        let rem = limit - out.len();
+        let sam_budget = adapt_sam.cur_k.min(rem.saturating_sub(1)).min(max_draft_k);
+        let mut drafts = sam.propose(next_tok, sam_budget);
+        let mut used_neural = false;
+        if drafts.is_empty() && eng.draft_loaded && num_loops == 2 && rem > 1 {
+            // Fall back to neural DoryDraftV1 when DualSAM finds no prompt/output suffix match!
+            let neural_k = adapt_neural.cur_k.min(rem.saturating_sub(1)).min(crate::draft::DRAFT_SLOTS);
+            if neural_k > 0 {
+                drafts = eng.draft_propose(next_tok, neural_k)?;
+                used_neural = true;
+            }
+        }
+        // Never speculatively propose past a stop token
+        if let Some(sp) = drafts.iter().position(|&t| tok.is_stop(t)) {
+            drafts.truncate(sp);
+        }
+
+        // Observe anchor into SAM right after proposing with it
+        sam.observe_committed(next_tok);
+
+        if drafts.is_empty() {
+            scalar_steps += 1;
+            next_tok = eng.try_forward_greedy(&[next_tok], num_loops)?;
+        } else {
+            let (emitted, n_acc) = eng.verify_greedy_rs_replay(next_tok, &drafts, num_loops)?;
+            if used_neural {
+                adapt_neural.record(drafts.len(), n_acc);
+            } else {
+                adapt_sam.record(drafts.len(), n_acc);
+            }
+            // `emitted` has length `n_acc + 1`: first `n_acc` matched `drafts[0..n_acc]` (and were already
+            // committed into KV/GDP!), while `emitted[n_acc]` is the bonus next token (not yet fed as anchor!).
+            let mut stopped = false;
+            for &t in &emitted[..n_acc] {
+                if tok.is_stop(t) || out.len() >= limit {
+                    stopped = true;
+                    break;
+                }
+                out.push(t);
+                sam.observe_committed(t);
+                if stream_stdout {
+                    stream_token_utf8(tok, t, &mut pending_utf8);
+                }
+            }
+            if stopped || out.len() >= limit {
+                break;
+            }
+            next_tok = emitted[n_acc];
+        }
+    }
+    eng.flush_pending_gdp()?;
+    let decode_s = t_dec.elapsed().as_secs_f64();
+    if stream_stdout {
+        if !pending_utf8.is_empty() {
+            print!("{}", String::from_utf8_lossy(&pending_utf8));
+        }
+        println!();
+    }
+    let stats = SpecStats {
+        spec_rounds: adapt_sam.rounds + adapt_neural.rounds,
+        scalar_steps,
+        total_drafted: adapt_sam.total_drafted + adapt_neural.total_drafted,
+        total_accepted: adapt_sam.total_accepted + adapt_neural.total_accepted,
+    };
+    Ok((out, prefill_s, decode_s, stats))
 }
 
 pub fn generate_tokens(
@@ -561,7 +707,20 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
                 chat.push_str(if thinking { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think></think>" });
                 tok.encode(&chat, true)
             };
-            match try_generate_tokens(eng, tok, &prompt_ids, num_loops, max_tokens, temp, top_k, top_p, min_p, 42, false) {
+            let spec_req = match j.get("spec_lookup") {
+                None => deslop || eng.draft_loaded,
+                Some(v) => match v.opt_bool() {
+                    Some(b) => b,
+                    None => { send_err(&mut stream, "400 Bad Request", "spec_lookup must be boolean"); continue; }
+                },
+            };
+            let gen_res = if temp <= 0.0 && spec_req {
+                try_generate_tokens_lookup_spec(eng, tok, &prompt_ids, num_loops, max_tokens, 15, false)
+                    .map(|(g, p, d, _)| (g, p, d))
+            } else {
+                try_generate_tokens(eng, tok, &prompt_ids, num_loops, max_tokens, temp, top_k, top_p, min_p, 42, false)
+            };
+            match gen_res {
                 Ok((gen_ids, pre_s, dec_s)) => {
                     let text = tok.decode(&gen_ids, true).trim().to_string();
                     let tok_s = if dec_s > 0.0 { gen_ids.len() as f64 / dec_s } else { 0.0 };

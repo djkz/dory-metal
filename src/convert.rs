@@ -587,16 +587,13 @@ fn choose_dtype(name: &str, shape: &[u64], mode: &str, layer_types: &[u32]) -> u
         return T_BF16;
     }
     if name.ends_with(".a_proj.weight") || name.ends_with(".b_proj.weight") {
-        return if mode == "q4k_turbo" && shape[1] % 32 == 0 { T_Q8_0 } else { T_BF16 };
+        return T_BF16;
     }
     // Token-dependent loop adapters (down_proj/up_proj) & state_update.proj
     if name.contains("loop_conditioning.down_proj")
         || name.contains("loop_conditioning.up_proj")
         || name == "model.state_update.proj.weight"
     {
-        if mode == "q4k_turbo" && shape[1] % 256 == 0 {
-            return T_Q4_K;
-        }
         return if shape[1] % 32 == 0 { T_Q8_0 } else { T_BF16 };
     }
     if mode == "q8_0" {
@@ -606,22 +603,14 @@ fn choose_dtype(name: &str, shape: &[u64], mode: &str, layer_types: &[u32]) -> u
         return T_Q8_0;
     }
     if name == "lm_head.weight" {
-        return match mode {
-            "q4k_turbo" => T_Q4_K,
-            "q4k_fast" => T_Q6_K,
-            _ => T_Q8_0,
-        };
+        return if mode == "q4k_fast" { T_Q6_K } else { T_Q8_0 };
     }
     if let Some(rest) = name.strip_prefix("model.layers.") {
         if let Some((li_s, _)) = rest.split_once('.') {
             if let Ok(li) = li_s.parse::<usize>() {
                 let lt = layer_types[li];
-                // Keep GDP q/k at Q8_0 in all profiles; in q4k_fast, quantize GDP v_proj (830 MiB/tok) to Q4_K!
-                if lt == 0
-                    && (name.ends_with(".q_proj.weight")
-                        || name.ends_with(".k_proj.weight")
-                        || (mode == "q4k_hybrid" && name.ends_with(".v_proj.weight")))
-                {
+                // Keep GDP q/k at Q8_0; in q4k_fast, quantize GDP v_proj & MLPs to MSE-optimized Q4_K
+                if lt == 0 && (name.ends_with(".q_proj.weight") || name.ends_with(".k_proj.weight")) {
                     return T_Q8_0;
                 }
                 if shape[1] % 256 == 0 {
@@ -635,8 +624,8 @@ fn choose_dtype(name: &str, shape: &[u64], mode: &str, layer_types: &[u32]) -> u
 
 pub fn convert_hf_to_gguf(model_dir: &Path, out_path: &Path, quant_mode: &str) -> std::io::Result<()> {
     assert!(
-        matches!(quant_mode, "bf16" | "q8_0" | "q4k_hybrid" | "q4k_fast" | "q4k_turbo"),
-        "quant must be bf16, q8_0, q4k_hybrid, q4k_fast, or q4k_turbo"
+        matches!(quant_mode, "bf16" | "q8_0" | "q4k_fast"),
+        "quant must be bf16, q8_0, or q4k_fast (obsolete low-accuracy q4k_turbo/q4k_hybrid removed)"
     );
     let t0 = Instant::now();
 

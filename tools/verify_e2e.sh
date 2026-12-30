@@ -5,7 +5,7 @@
 set -euo pipefail
 
 BIN="${1:-/Users/tima/ai/engines/dory-metal/target/release/dory-metal}"
-MODEL="${2:-/Users/tima/ai/model_zoo/marlin-4b-dory/marlin-4b-dory-q4k-fast.gguf}"
+MODEL="${2:-/Users/tima/ai/model_zoo/marlin-4b-dory/marlin-4b-dory-q8_0.gguf}"
 LORA="${3:-/Users/tima/ai/model_zoo/marlin-4b-dory/m1c_best.dorylora}"
 
 TMPDIR="$(mktemp -d /tmp/dory_e2e_XXXXXX)"
@@ -48,11 +48,21 @@ OUT5="$("$BIN" run --model "$MODEL" --lora "$LORA" --cartridge "$TMPDIR/home_v2.
   --prompt "From memory only, what is the temperature for GarageHeater? Reply with just the value or <IDK>." 2>/dev/null | tr -d '\r\n')"
 assert_eq "v2 still-unknown GarageHeater" "$OUT5" "<IDK>"
 
+OUT6="$("$BIN" run --model "$MODEL" --lora "$LORA" --cartridge "$TMPDIR/home_v2.dorycart" --loops 2 --max-tokens 16 --spec-lookup \
+  --prompt "From memory only, what is the temperature for NightThermostat? Reply with just the value or <IDK>." 2>/dev/null | tr -d '\r\n')"
+assert_eq "v2 spec-lookup NightThermostat" "$OUT6" "64 F"
+
+OUT7="$("$BIN" run --model "$MODEL" --lora "$LORA" --cartridge "$TMPDIR/home_v2.dorycart" --loops 2 --max-tokens 16 --spec-lookup \
+  --prompt "From memory only, what is the temperature for GarageHeater? Reply with just the value or <IDK>." 2>/dev/null | tr -d '\r\n')"
+assert_eq "v2 spec-lookup unknown GarageHeater" "$OUT7" "<IDK>"
+
 echo ""
-echo "=== 2. ANTI-SLOP FILTER (dory-metal deslop) ==="
+echo "=== 2. ANTI-SLOP FILTER (dory-metal deslop --spec-lookup vs scalar) ==="
 SLOP_IN=$'Let'\''s dive in! This isn'\''t just a faster inference engine — it'\''s a paradigm-shifting game-changer that serves as a testament to modern Apple Silicon engineering!\n- **Blazing Speed:** Achieves 120+ tok/s in under 3 GiB.\n- **True Plasticity:** Zero-KV cartridges remember your house rules across reboots.\nIn conclusion, this pivotal breakthrough redefines the landscape of local AI.'
 DESLOP_OUT="$(echo "$SLOP_IN" | "$BIN" deslop --model "$MODEL" --loops 2 2>/dev/null)"
+DESLOP_SPEC="$(echo "$SLOP_IN" | "$BIN" deslop --model "$MODEL" --loops 2 --spec-lookup 2>/dev/null)"
 echo "$DESLOP_OUT"
+assert_eq "deslop spec-lookup == scalar" "$DESLOP_SPEC" "$DESLOP_OUT"
 if [[ -z "$DESLOP_OUT" ]] || grep -qiE "game-changer|testament to|smoking gun" <<<"$DESLOP_OUT"; then
   echo "FAIL [deslop]: output empty or retained banned slop phrases" >&2
   exit 1

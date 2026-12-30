@@ -28,6 +28,12 @@ constant uint GDP_V_CH     = 9216;   // 3 * 3072
 constant uint GDP_K_CH     = 1536;   // 3 * 512
 constant uint GDP_Q_CH     = 512;    // 1 * 512
 constant uint GDP_CH       = 11264;  // 9216 + 1536 + 512
+constant uint GDP_PEND_STRIDE = 11136; // 9216 (v) + 1536 (k) + 96 (decay) + 288 (beta)
+constant uint MAX_VERIFY_M = 16;
+constant ulong GDP_PEND_SLOT_ELEMS = ulong(MAX_VERIFY_M) * ulong(GDP_PEND_STRIDE);
+constant ulong GDP_PEND_BANK_ELEMS = 56ul * GDP_PEND_SLOT_ELEMS;
+constant ulong GDP_RAW_SLOT_ELEMS  = ulong(MAX_VERIFY_M) * ulong(GDP_CH);
+constant ulong GDP_RAW_BANK_ELEMS  = 56ul * GDP_RAW_SLOT_ELEMS;
 constant uint GDP_NORM_GRP = 384;    // 3072 / 8
 constant uint ATTN_NQ      = 24;
 constant uint ATTN_NKV     = 8;
@@ -74,21 +80,31 @@ inline void qk45_scale_min(uint j, device const uchar * sc, thread float & s_out
     m_out = dmin * float(m);
 }
 
-// ---- Quantized Vectorized Dot Products (Zero-Shmem L1-Cached for Maximum M5 Max Occupancy) ----
+// ---- Quantized Vectorized Dot Products (High-ILP Multi-Token M=1..4 GEMV!) ----
+
+struct block_q8_0 {
+    half d;
+    int8_t qs[32];
+};
+
+struct block_q4_K {
+    half d;
+    half dmin;
+    uchar scales[12];
+    uchar qs[128];
+};
 
 template <uint M_TOK>
 inline void dot_bf16_m(device const uchar * row, device const float * X, uint cols, ushort lane, thread float (&acc)[M_TOK]) {
-    device const ushort * bp = (device const ushort *) row;
-    for (uint i = lane * 4u; i < cols; i += 128u) {
-        const float4 wf = float4(
-            bf16_u16(bp[i + 0u]),
-            bf16_u16(bp[i + 1u]),
-            bf16_u16(bp[i + 2u]),
-            bf16_u16(bp[i + 3u])
-        );
+    for (uint i = uint(lane) * 8u; i < cols; i += 256u) {
+        const ushort4 a = *(device const ushort4 *) (row + 2u * i);
+        const ushort4 b = *(device const ushort4 *) (row + 2u * i + 8u);
+        const float4 wa = float4(bf16_u16(a.x), bf16_u16(a.y), bf16_u16(a.z), bf16_u16(a.w));
+        const float4 wb = float4(bf16_u16(b.x), bf16_u16(b.y), bf16_u16(b.z), bf16_u16(b.w));
         #pragma unroll
         for (uint t = 0; t < M_TOK; t++) {
-            acc[t] += dot(wf, *(device const float4 *) (X + t * cols + i));
+            device const float * xt = X + t * cols + i;
+            acc[t] += dot(wa, *(device const float4 *) xt) + dot(wb, *(device const float4 *) (xt + 4u));
         }
     }
     #pragma unroll
@@ -98,20 +114,20 @@ inline void dot_bf16_m(device const uchar * row, device const float * X, uint co
 template <uint M_TOK>
 inline void dot_q8_0_m(device const uchar * row, device const float * X, uint cols, ushort lane, thread float (&acc)[M_TOK]) {
     const uint nb = cols >> 5;
-    const uint b_lane = lane >> 3;
-    const uint g_lane = (lane & 7u) << 2;
-    for (uint ib = 0; ib < nb; ib += 4u) {
-        const uint bidx = ib + b_lane;
-        if (bidx < nb) {
-            device const uchar * b = row + bidx * 34u;
-            const float d = f16_load(b);
-            const packed_char4 q4 = *(device const packed_char4 *) (b + 2u + g_lane);
-            const float4 wf = float4(q4) * d;
-            const uint x_off = bidx * 32u + g_lane;
+    for (uint ib = uint(lane); ib < nb; ib += 32u) {
+        device const block_q8_0 * b = (device const block_q8_0 *) row + ib;
+        const float d = float(b->d);
+        device const packed_char4 * qp = (device const packed_char4 *) b->qs;
+        packed_char4 qv[8];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) qv[i] = qp[i];
+        #pragma unroll
+        for (uint t = 0; t < M_TOK; t++) {
+            device const float4 * xp = (device const float4 *) (X + t * cols + ib * 32u);
+            float s = 0.0f;
             #pragma unroll
-            for (uint t = 0; t < M_TOK; t++) {
-                acc[t] += dot(wf, *(device const float4 *) (X + t * cols + x_off));
-            }
+            for (int i = 0; i < 8; i++) s += dot(xp[i], float4(char4(qv[i])));
+            acc[t] += s * d;
         }
     }
     #pragma unroll
@@ -121,24 +137,97 @@ inline void dot_q8_0_m(device const uchar * row, device const float * X, uint co
 template <uint M_TOK>
 inline void dot_q4_k_m(device const uchar * row, device const float * X, uint cols, ushort lane, thread float (&acc)[M_TOK]) {
     const uint nb = cols >> 8;
-    const uint g  = lane >> 3;
-    const uint j4 = (lane & 7u) << 2;
-    for (uint ib = 0; ib < nb; ib++) {
-        device const uchar * b = row + ib * 144u;
-        const float d = f16_load(b), dmin = f16_load(b + 2u);
-        device const uchar * sc = b + 4u;
-        device const uchar * qs = b + 16u + g * 32u + j4;
-        float d1, m1, d2, m2;
-        qk45_scale_min(g * 2u + 0u, sc, d1, m1, d, dmin);
-        qk45_scale_min(g * 2u + 1u, sc, d2, m2, d, dmin);
-        const packed_uchar4 q4 = *(device const packed_uchar4 *) qs;
-        const float4 wlo = float4(q4.x & 0xFu, q4.y & 0xFu, q4.z & 0xFu, q4.w & 0xFu) * d1 - m1;
-        const float4 whi = float4(q4.x >> 4,   q4.y >> 4,   q4.z >> 4,   q4.w >> 4)   * d2 - m2;
-        const uint x0 = ib * 256u + g * 64u + j4;
+    const short ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    for (uint ib = uint(ix); ib < nb; ib += 4u) {
+        device const block_q4_K * b = (device const block_q4_K *) row + ib;
+        const float d = float(b->d);
+        const float dmin = float(b->dmin);
+        device const ushort * sc = (device const ushort *) b->scales + iq;
+        device const ushort * q1 = (device const ushort *) b->qs + 16 * iq + 4 * ir;
+        device const ushort * q2 = q1 + 32;
+        ushort sc16[4];
+        thread const uchar * sc8 = (thread const uchar *) sc16;
+        sc16[0] = sc[0] & 0x3f3f;
+        sc16[1] = sc[2] & 0x3f3f;
+        sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+        sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+        ushort q1v[4], q2v[4];
+        #pragma unroll
+        for (short i = 0; i < 4; ++i) { q1v[i] = q1[i]; q2v[i] = q2[i]; }
+
+        const uint x_off = ib * 256u + uint(64 * iq + 8 * ir);
         #pragma unroll
         for (uint t = 0; t < M_TOK; t++) {
-            device const float * xt = X + t * cols + x0;
-            acc[t] += dot(wlo, *(device const float4 *) xt) + dot(whi, *(device const float4 *) (xt + 32u));
+            device const float * y4 = X + t * cols + x_off;
+            float4 acc1 = 0.0f, acc2 = 0.0f, sumy = 0.0f;
+            #pragma unroll
+            for (short i = 0; i < 4; ++i) {
+                const float l0 = y4[2 * i + 0],   l1 = y4[2 * i + 1];
+                const float l8 = y4[2 * i + 32],  l9 = y4[2 * i + 33];
+                const float h0 = y4[2 * i + 128], h1 = y4[2 * i + 129];
+                const float h8 = y4[2 * i + 160], h9 = y4[2 * i + 161];
+                sumy[0] += l0 + l1;
+                sumy[1] += l8 + l9;
+                sumy[2] += h0 + h1;
+                sumy[3] += h8 + h9;
+                const ushort v1 = q1v[i], v2 = q2v[i];
+                acc1[0] += l0 * (v1 & 0x000Fu);
+                acc1[1] += l1 * (v1 & 0x0F00u);
+                acc1[2] += l8 * (v1 & 0x00F0u);
+                acc1[3] += l9 * (v1 & 0xF000u);
+                acc2[0] += h0 * (v2 & 0x000Fu);
+                acc2[1] += h1 * (v2 & 0x0F00u);
+                acc2[2] += h8 * (v2 & 0x00F0u);
+                acc2[3] += h9 * (v2 & 0xF000u);
+            }
+            acc[t] += d * ((acc1[0] + (1.f / 256.f) * acc1[1]) * sc8[0] +
+                           (acc1[2] + (1.f / 256.f) * acc1[3]) * sc8[1] * (1.f / 16.f) +
+                           (acc2[0] + (1.f / 256.f) * acc2[1]) * sc8[4] +
+                           (acc2[2] + (1.f / 256.f) * acc2[3]) * sc8[5] * (1.f / 16.f)) -
+                      dmin * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0; t < M_TOK; t++) acc[t] = simd_sum(acc[t]);
+}
+
+template <uint M_TOK>
+inline void dot_q6_k_m(device const uchar * row, device const float * X, uint cols, ushort lane, thread float (&acc)[M_TOK]) {
+    const uint nb = cols >> 8;
+    const uint half_i = lane >> 4;
+    const uint sub = (lane >> 3) & 1u;
+    const uint l4 = (lane & 7u) << 2;
+    const uint is = l4 >> 4;
+    const uint sh_lo = sub * 2u;
+    const uint sh_hi = sh_lo + 4u;
+    const uint x_lane = half_i * 128u + sub * 32u + l4;
+    for (uint ib = 0; ib < nb; ib++) {
+        device const uchar * b = row + ib * 210u;
+        device const uchar * qlh = b + half_i * 64u;
+        device const uchar * qhh = b + 128u + half_i * 32u;
+        device const int8_t * sch = (device const int8_t *) (b + 192u + half_i * 8u);
+        const float d = f16_load(b + 208u);
+        const packed_uchar4 ql4 = *(device const packed_uchar4 *) (qlh + sub * 32u + l4);
+        const packed_uchar4 qh4 = *(device const packed_uchar4 *) (qhh + l4);
+        const float s_lo = d * float(sch[is + sh_lo]);
+        const float s_hi = d * float(sch[is + sh_hi]);
+        const float4 wlo = float4(
+            int((ql4.x & 0xFu) | (((qh4.x >> sh_lo) & 3u) << 4)) - 32,
+            int((ql4.y & 0xFu) | (((qh4.y >> sh_lo) & 3u) << 4)) - 32,
+            int((ql4.z & 0xFu) | (((qh4.z >> sh_lo) & 3u) << 4)) - 32,
+            int((ql4.w & 0xFu) | (((qh4.w >> sh_lo) & 3u) << 4)) - 32
+        ) * s_lo;
+        const float4 whi = float4(
+            int((ql4.x >> 4) | (((qh4.x >> sh_hi) & 3u) << 4)) - 32,
+            int((ql4.y >> 4) | (((qh4.y >> sh_hi) & 3u) << 4)) - 32,
+            int((ql4.z >> 4) | (((qh4.z >> sh_hi) & 3u) << 4)) - 32,
+            int((ql4.w >> 4) | (((qh4.w >> sh_hi) & 3u) << 4)) - 32
+        ) * s_hi;
+        const uint base = ib * 256u + x_lane;
+        #pragma unroll
+        for (uint t = 0; t < M_TOK; t++) {
+            device const float * xt = X + t * cols + base;
+            acc[t] += dot(wlo, *(device const float4 *) xt) + dot(whi, *(device const float4 *) (xt + 64u));
         }
     }
     #pragma unroll
@@ -207,6 +296,7 @@ kernel void k_dory_gemv_t(
 
     if (a.ty == T_Q4_K) dot_q4_k_m<M_TOK>(wrow, X, a.cols, lane, acc);
     else if (a.ty == T_Q8_0) dot_q8_0_m<M_TOK>(wrow, X, a.cols, lane, acc);
+    else if (a.ty == T_Q6_K) dot_q6_k_m<M_TOK>(wrow, X, a.cols, lane, acc);
     else dot_bf16_m<M_TOK>(wrow, X, a.cols, lane, acc);
 
     if (lane == 0) {
@@ -225,22 +315,13 @@ template [[host_name("k_dory_gemv_m2")]]    kernel void k_dory_gemv_t<2u, false>
 template [[host_name("k_dory_gemv_m3")]]    kernel void k_dory_gemv_t<3u, false>(device const uchar *, device float *, device float *, constant GemmArgs &, uint, ushort, ushort);
 template [[host_name("k_dory_gemv_m4")]]    kernel void k_dory_gemv_t<4u, false>(device const uchar *, device float *, device float *, constant GemmArgs &, uint, ushort, ushort);
 template [[host_name("k_dory_lm_gemv_m1")]] kernel void k_dory_gemv_t<1u, true>(device const uchar *, device float *, device float *, constant GemmArgs &, uint, ushort, ushort);
+template [[host_name("k_dory_lm_gemv_m2")]] kernel void k_dory_gemv_t<2u, true>(device const uchar *, device float *, device float *, constant GemmArgs &, uint, ushort, ushort);
+template [[host_name("k_dory_lm_gemv_m3")]] kernel void k_dory_gemv_t<3u, true>(device const uchar *, device float *, device float *, constant GemmArgs &, uint, ushort, ushort);
+template [[host_name("k_dory_lm_gemv_m4")]] kernel void k_dory_gemv_t<4u, true>(device const uchar *, device float *, device float *, constant GemmArgs &, uint, ushort, ushort);
 
 // ---- Battle-Tested High-Bandwidth M=1 Decode GEMV (harvested from muse-metal v4!) ----
 // Uses 1 full Q8_0 block (32 elems) per lane and 4 parallel Q4_K superblocks/SIMD with
 // pre-summed x (`sumy`) + shared X registers across NR=2 or NR=4 rows -> ~500 GB/s on M5 Max!
-
-struct block_q8_0 {
-    half d;
-    int8_t qs[32];
-};
-
-struct block_q4_K {
-    half d;
-    half dmin;
-    uchar scales[12];
-    uchar qs[128];
-};
 
 template <int NR>
 inline void muse_dot_q8_0(device const uchar * const * w, int cols, device const float * x, ushort lane, thread float * sumf) {
@@ -688,6 +769,39 @@ inline void dory_deq32_tg(device const uchar * wrow, uint k, threadgroup half4 *
         dst[5] = fma(dory_nib4((v1.y >> sh) & 0x0F0F0F0Fu), df, -mf);
         dst[6] = fma(dory_nib4((v1.z >> sh) & 0x0F0F0F0Fu), df, -mf);
         dst[7] = fma(dory_nib4((v1.w >> sh) & 0x0F0F0F0Fu), df, -mf);
+    } else if constexpr (WTYPE == T_Q6_K) {
+        const uint ib = k >> 8;
+        const uint off256 = k & 255u;
+        const uint half_i = off256 >> 7;
+        const uint q_idx = (off256 & 127u) >> 5;
+        const uint sub = q_idx & 1u;
+        const uint hi = q_idx >> 1;
+        const uint sh = q_idx * 2u;
+        device const uchar * b = wrow + ib * 210u;
+        device const uchar * qlp = b + half_i * 64u + sub * 32u;
+        device const uchar * qhp = b + 128u + half_i * 32u;
+        device const int8_t * sch = (device const int8_t *) (b + 192u + half_i * 8u);
+        const float d = f16_load(b + 208u);
+        const half s0 = half(d * float(sch[q_idx * 2u + 0u]));
+        const half s1 = half(d * float(sch[q_idx * 2u + 1u]));
+        #pragma unroll
+        for (uint j = 0; j < 8u; j++) {
+            const packed_uchar4 ql4 = ((device const packed_uchar4 *) qlp)[j];
+            const packed_uchar4 qh4 = ((device const packed_uchar4 *) qhp)[j];
+            const half sc = (j < 4u) ? s0 : s1;
+            const half4 qv = hi ? half4(
+                int((ql4.x >> 4) | (((qh4.x >> sh) & 3u) << 4)) - 32,
+                int((ql4.y >> 4) | (((qh4.y >> sh) & 3u) << 4)) - 32,
+                int((ql4.z >> 4) | (((qh4.z >> sh) & 3u) << 4)) - 32,
+                int((ql4.w >> 4) | (((qh4.w >> sh) & 3u) << 4)) - 32
+            ) : half4(
+                int((ql4.x & 0xFu) | (((qh4.x >> sh) & 3u) << 4)) - 32,
+                int((ql4.y & 0xFu) | (((qh4.y >> sh) & 3u) << 4)) - 32,
+                int((ql4.z & 0xFu) | (((qh4.z >> sh) & 3u) << 4)) - 32,
+                int((ql4.w & 0xFu) | (((qh4.w >> sh) & 3u) << 4)) - 32
+            );
+            dst[j] = qv * sc;
+        }
     } else {
         // BF16
         device const ushort * bp = (device const ushort *) (wrow + k * 2u);
@@ -702,10 +816,11 @@ inline void dory_deq32_tg(device const uchar * wrow, uint k, threadgroup half4 *
     }
 }
 
-template <uint WTYPE, int NRB>
+template <uint WTYPE, int NRB, bool TO_LOGITS>
 inline void dory_gemm_mt_impl(
     device const uchar * W,
     device float * A,
+    device float * L,
     constant GemmArgs & a,
     threadgroup half * sa,
     uint2 gid,
@@ -746,27 +861,40 @@ inline void dory_gemm_mt_impl(
 
     const int tileM = min(MT_NRA, M - ra);
     const int tileN = min(NRB, N - rb);
-    auto tC = tensor(A + a.out_off + ulong(rb) * ulong(M) + ulong(ra), dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
+    device float * dst_base = TO_LOGITS ? L : (A + a.out_off);
+    auto tC = tensor(dst_base + ulong(rb) * ulong(M) + ulong(ra), dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
     cT.store(tC);
 }
 
-kernel void k_dory_gemm_mt16_bf16(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_BF16, 16>(W, A, a, sa, gid, tid);
+kernel void k_dory_gemm_mt16_bf16(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_BF16, 16, false>(W, A, L, a, sa, gid, tid);
 }
-kernel void k_dory_gemm_mt16_q8_0(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q8_0, 16>(W, A, a, sa, gid, tid);
+kernel void k_dory_gemm_mt16_q8_0(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q8_0, 16, false>(W, A, L, a, sa, gid, tid);
 }
-kernel void k_dory_gemm_mt16_q4k(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q4_K, 16>(W, A, a, sa, gid, tid);
+kernel void k_dory_gemm_mt16_q4k(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q4_K, 16, false>(W, A, L, a, sa, gid, tid);
 }
-kernel void k_dory_gemm_mt64_bf16(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_BF16, 64>(W, A, a, sa, gid, tid);
+kernel void k_dory_gemm_mt64_bf16(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_BF16, 64, false>(W, A, L, a, sa, gid, tid);
 }
-kernel void k_dory_gemm_mt64_q8_0(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q8_0, 64>(W, A, a, sa, gid, tid);
+kernel void k_dory_gemm_mt64_q8_0(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q8_0, 64, false>(W, A, L, a, sa, gid, tid);
 }
-kernel void k_dory_gemm_mt64_q4k(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q4_K, 64>(W, A, a, sa, gid, tid);
+kernel void k_dory_gemm_mt64_q4k(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q4_K, 64, false>(W, A, L, a, sa, gid, tid);
+}
+kernel void k_dory_lm_mt16_bf16(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_BF16, 16, true>(W, A, L, a, sa, gid, tid);
+}
+kernel void k_dory_lm_mt16_q8_0(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q8_0, 16, true>(W, A, L, a, sa, gid, tid);
+}
+kernel void k_dory_lm_mt16_q6k(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q6_K, 16, true>(W, A, L, a, sa, gid, tid);
+}
+kernel void k_dory_lm_mt16_q4k(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], device float * L [[buffer(4)]], constant GemmArgs & a [[buffer(5)]], uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[MT_NRA * MT_BK]; dory_gemm_mt_impl<T_Q4_K, 16, true>(W, A, L, a, sa, gid, tid);
 }
 
 // ---- 4. Fused RMSNorm + Precomputed AdaLN Conditioning (+ optional FP16 write) ----
@@ -1063,14 +1191,123 @@ kernel void k_dory_gdp_conv_save(
     st[2u * GDP_CH + c] = n2;
 }
 
-// Register-Resident Householder-3 GDP Recurrence (ZERO threadgroup memory!)
+// Speculative 1-Slot Ping-Pong GDP Conv1D + Pending Replay Stash (ZERO snapshot copies!)
+// Handles:
+//   - replay_n > 0: commits `replay_n` accepted raw inputs from `read_bank` into `GDP_CONV`
+//   - m_tokens > 0, save_snaps != 0: computes causal conv1d + decay + beta in registers without clobbering `GDP_CONV`,
+//     stashing raw inputs into `GDP_RAW_PEND[write_bank]` and post-conv (v, k, decay, beta) into `GDP_PEND[write_bank]`
+//   - m_tokens > 0, save_snaps == 0: commits both `replay_n` and `m_tokens` into `GDP_CONV` (seamless return to scalar!)
+//   - m_tokens == 0, replay_n > 0: pure flush into `GDP_CONV`!
+// Grid: (ceil(11264 / 256) = 44, 1, 1), TG = 256
+struct GdpConvSpecArgs {
+    uint v_off, k_off, q_off, a_off, b_off;
+    uint conv_out_off, decay_off, beta_off;
+    uint conv_w_off, dt_off, alog_off;
+    uint slot_idx, m_tokens, replay_n, save_snaps, read_bank, write_bank;
+};
+
+inline float gdp_read_mixed_spec(device const float * A, constant GdpConvSpecArgs & a, uint t, uint c) {
+    if (c < GDP_V_CH) return A[a.v_off + t * GDP_V_CH + c];
+    if (c < GDP_V_CH + GDP_K_CH) return A[a.k_off + t * GDP_K_CH + (c - GDP_V_CH)];
+    return A[a.q_off + t * GDP_Q_CH + (c - GDP_V_CH - GDP_K_CH)];
+}
+
+kernel void k_dory_gdp_conv_spec(
+    device const uchar * PB [[buffer(1)]],
+    device float * A [[buffer(2)]],
+    device float * GDP_CONV [[buffer(9)]],
+    device float * GDP_PEND [[buffer(12)]],
+    device float * GDP_RAW_PEND [[buffer(13)]],
+    constant GdpConvSpecArgs & a [[buffer(5)]],
+    uint gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = gid * 256u + uint(tid);
+    if (c >= GDP_CH) return;
+
+    device float * st = GDP_CONV + ulong(a.slot_idx) * (3u * GDP_CH);
+    float h0 = st[0u * GDP_CH + c];
+    float h1 = st[1u * GDP_CH + c];
+    float h2 = st[2u * GDP_CH + c];
+
+    // Step 1: Replay `replay_n` committed raw inputs from `read_bank` into committed `GDP_CONV`
+    if (a.replay_n > 0u) {
+        device const float * raw_r = GDP_RAW_PEND + ulong(a.read_bank) * GDP_RAW_BANK_ELEMS + ulong(a.slot_idx) * GDP_RAW_SLOT_ELEMS;
+        for (uint rt = 0; rt < a.replay_n; rt++) {
+            const float xc = raw_r[ulong(rt) * GDP_CH + c];
+            h0 = h1; h1 = h2; h2 = xc;
+        }
+        if (a.save_snaps != 0u || a.m_tokens == 0u) {
+            st[0u * GDP_CH + c] = h0;
+            st[1u * GDP_CH + c] = h1;
+            st[2u * GDP_CH + c] = h2;
+        }
+    }
+
+    if (a.m_tokens == 0u) return;
+
+    device const float * w = (device const float *) (PB + a.conv_w_off) + c * 4u;
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    device float * raw_w  = GDP_RAW_PEND + ulong(a.write_bank) * GDP_RAW_BANK_ELEMS + ulong(a.slot_idx) * GDP_RAW_SLOT_ELEMS;
+    device float * pend_w = GDP_PEND     + ulong(a.write_bank) * GDP_PEND_BANK_ELEMS + ulong(a.slot_idx) * GDP_PEND_SLOT_ELEMS;
+
+    // Step 2: Causal conv1d + SiLU over current `m_tokens`, stashing into `write_bank` when `save_snaps != 0`
+    for (uint t = 0; t < a.m_tokens; t++) {
+        const float xc = gdp_read_mixed_spec(A, a, t, c);
+        if (a.save_snaps != 0u) {
+            raw_w[ulong(t) * GDP_CH + c] = xc;
+        }
+        const float y  = w0 * h0 + w1 * h1 + w2 * h2 + w3 * xc;
+        const float sy = silu_f(y);
+        A[a.conv_out_off + ulong(t) * GDP_CH + c] = sy;
+        if (a.save_snaps != 0u && c < (GDP_V_CH + GDP_K_CH)) {
+            pend_w[ulong(t) * GDP_PEND_STRIDE + c] = sy;
+        }
+        h0 = h1; h1 = h2; h2 = xc;
+    }
+
+    if (a.save_snaps == 0u) {
+        st[0u * GDP_CH + c] = h0;
+        st[1u * GDP_CH + c] = h1;
+        st[2u * GDP_CH + c] = h2;
+    }
+
+    if (c < GDP_HV) {
+        const float dt   = ((device const float *) (PB + a.dt_off))[c];
+        const float alog = ((device const float *) (PB + a.alog_off))[c];
+        const float ea   = exp(alog);
+        for (uint t = 0; t < a.m_tokens; t++) {
+            const float araw = A[a.a_off + t * GDP_HV + c];
+            const float dec  = exp(-ea * softplus_f(araw + dt));
+            A[a.decay_off + t * GDP_HV + c] = dec;
+            if (a.save_snaps != 0u) {
+                pend_w[ulong(t) * GDP_PEND_STRIDE + (GDP_V_CH + GDP_K_CH) + c] = dec;
+            }
+        }
+    }
+    if (c < GDP_M * GDP_HV) {
+        for (uint t = 0; t < a.m_tokens; t++) {
+            const float bt = sigm(A[a.b_off + t * (GDP_M * GDP_HV) + c]);
+            A[a.beta_off + t * (GDP_M * GDP_HV) + c] = bt;
+            if (a.save_snaps != 0u) {
+                pend_w[ulong(t) * GDP_PEND_STRIDE + (GDP_V_CH + GDP_K_CH + GDP_HV) + c] = bt;
+            }
+        }
+    }
+}
+
+// Register-Resident Householder-3 GDP Recurrence + 1-Slot Ping-Pong `rs_replay` (ZERO snapshot writes!)
 // State buffer layout: [slot, hv (96), row/v (32), k (64)] FP32 -> 100% coalesced float2/lane across 32 lanes!
 // Grid: (GDP_VHD / 4 = 8, GDP_HV = 96, 1), TG = (32, 4, 1) = 128 threads
-struct GdpRecArgs { uint conv_out_off, decay_off, beta_off, out_off, slot_idx, m_tokens; };
+struct GdpRecArgs {
+    uint conv_out_off, decay_off, beta_off, out_off;
+    uint slot_idx, m_tokens, replay_n, save_snaps, read_bank;
+};
 
 kernel void k_dory_gdp_recurrence(
     device float * A [[buffer(2)]],
     device float * GDP_SSM [[buffer(10)]],
+    device const float * GDP_PEND [[buffer(12)]],
     constant GdpRecArgs & a [[buffer(5)]],
     uint2 gid [[threadgroup_position_in_grid]],
     uint2 tpitg [[thread_position_in_threadgroup]]
@@ -1086,6 +1323,31 @@ kernel void k_dory_gdp_recurrence(
     device float * s_ptr   = GDP_SSM + ulong(a.slot_idx) * slot_elems + row_off;
     float2 ls = *(device const float2 *) (s_ptr + tx * 2u);
 
+    // Step 1: Replay `replay_n` accepted tokens from previous spec_verify into `ls` & commit ONCE!
+    if (a.replay_n > 0u) {
+        device const float * pend_slot = GDP_PEND + ulong(a.read_bank) * GDP_PEND_BANK_ELEMS + ulong(a.slot_idx) * GDP_PEND_SLOT_ELEMS;
+        for (uint rt = 0; rt < a.replay_n; rt++) {
+            device const float * p_t = pend_slot + ulong(rt) * GDP_PEND_STRIDE;
+            const float dec = p_t[(GDP_V_CH + GDP_K_CH) + hv];
+            ls *= dec;
+
+            #pragma unroll
+            for (uint s_i = 0; s_i < GDP_M; s_i++) {
+                device const float * k_ptr = p_t + GDP_V_CH + (s_i * GDP_HK + hk) * GDP_KHD;
+                float2 kv = *(device const float2 *) (k_ptr + tx * 2u);
+                kv *= rsqrt(simd_sum(dot(kv, kv)) + 1e-6f);
+                const float vs = p_t[(s_i * GDP_HV + hv) * GDP_VHD + row];
+                const float bs = p_t[(GDP_V_CH + GDP_K_CH + GDP_HV) + s_i * GDP_HV + hv];
+                const float s_k = simd_sum(dot(ls, kv));
+                ls += kv * (bs * (vs - s_k));
+            }
+        }
+        if (a.save_snaps != 0u || a.m_tokens == 0u) {
+            *(device float2 *) (s_ptr + tx * 2u) = ls;
+        }
+    }
+
+    // Step 2: Advance current `m_tokens` in registers (ZERO SSM writes when save_snaps != 0!)
     for (uint t = 0; t < a.m_tokens; t++) {
         device const float * conv_t = A + a.conv_out_off + ulong(t) * GDP_CH;
         const float dec = A[a.decay_off + t * GDP_HV + hv];
@@ -1111,7 +1373,9 @@ kernel void k_dory_gdp_recurrence(
         }
     }
 
-    *(device float2 *) (s_ptr + tx * 2u) = ls;
+    if (a.save_snaps == 0u && a.m_tokens > 0u) {
+        *(device float2 *) (s_ptr + tx * 2u) = ls;
+    }
 }
 
 // Exact Gated Group RMSNorm (Astra §1: multiply by SiLU(z) BEFORE normalizing 8 groups of 384 channels!)
@@ -1166,8 +1430,8 @@ kernel void k_dory_nope_kv_store(
     KV[kv_base + ulong(a.kv_cap) * stride + off] = half(A[a.v_off + m * (ATTN_NKV * ATTN_HD) + hi * ATTN_HD + tid]);
 }
 
-// Zero-Barrier 1-Simdgroup NoPE GQA-3 SDPA (Decode & Offset-Causal Chunked Prefill!)
-// Grid: (ATTN_NQ = 24, M, 1), TG = 32 (4 floats/lane = 128 head_dim!)
+// Shared-KV GQA-3 NoPE SDPA (Short-Context & Prefill): loads each K/V vector ONCE for all 3 Q heads!
+// Grid: (ATTN_NKV = 8, M, 1), TG = 32 (4 floats/lane = 128 head_dim -> 3x less KV DRAM traffic!)
 struct SdpaArgs {
     uint q_off, out_off, out_h_off;
     uint kv_off_lo, kv_off_hi, kv_cap, pos0;
@@ -1181,48 +1445,57 @@ kernel void k_dory_nope_sdpa(
     uint2 gid [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-    const uint h   = gid.x;
-    const uint m   = gid.y;
-    const uint kvh = h / 3u; // integer div: GQA-3 exact match to PyTorch enable_gqa=True!
+    const uint kvh   = gid.x; // 0..7
+    const uint m     = gid.y;
+    const uint h0    = kvh * 3u;
     const uint k_end = a.pos0 + m + 1u;
 
-    device const float4 * qp = (device const float4 *) (A + a.q_off + m * (ATTN_NQ * ATTN_HD) + h * ATTN_HD);
-    const float4 qv = qp[lane] * a.scale;
+    float4 qv[3];
+    float max_s[3] = { -1e30f, -1e30f, -1e30f };
+    float sum_e[3] = { 0.0f, 0.0f, 0.0f };
+    float4 acc[3]  = { float4(0.0f), float4(0.0f), float4(0.0f) };
+    #pragma unroll
+    for (uint j = 0; j < 3u; j++) {
+        qv[j] = (*(device const float4 *) (A + a.q_off + m * (ATTN_NQ * ATTN_HD) + (h0 + j) * ATTN_HD + lane * 4u)) * a.scale;
+    }
 
     const ulong kv_base = (ulong(a.kv_off_hi) << 32) | ulong(a.kv_off_lo);
     const ulong stride  = ulong(ATTN_NKV * ATTN_HD);
     const ulong k_slab  = kv_base + ulong(kvh * ATTN_HD + lane * 4u);
     const ulong v_slab  = kv_base + ulong(a.kv_cap) * stride + ulong(kvh * ATTN_HD + lane * 4u);
 
-    float max_s = -1e30f;
-    float sum_e = 0.0f;
-    float4 acc  = float4(0.0f);
-
     for (uint p = 0; p < k_end; p++) {
         const float4 kv = float4(*(device const half4 *) (KV + k_slab + ulong(p) * stride));
-        const float s   = simd_sum(dot(qv, kv));
-        const float nm  = max(max_s, s);
-        const float e_old = exp(max_s - nm);
-        const float e_cur = exp(s - nm);
         const float4 vv = float4(*(device const half4 *) (KV + v_slab + ulong(p) * stride));
-        acc   = acc * e_old + vv * e_cur;
-        sum_e = sum_e * e_old + e_cur;
-        max_s = nm;
+        #pragma unroll
+        for (uint j = 0; j < 3u; j++) {
+            const float s  = simd_sum(dot(qv[j], kv));
+            const float nm = max(max_s[j], s);
+            const float eo = exp(max_s[j] - nm);
+            const float ec = exp(s - nm);
+            acc[j]   = acc[j] * eo + vv * ec;
+            sum_e[j] = sum_e[j] * eo + ec;
+            max_s[j] = nm;
+        }
     }
 
-    const float4 ov = acc * (1.0f / sum_e);
-    *(device float4 *) (A + a.out_off + m * (ATTN_NQ * ATTN_HD) + h * ATTN_HD + lane * 4u) = ov;
-    if (a.out_h_off != 0u) {
-        *(device half4 *) (((device half *) (A + a.out_h_off)) + m * (ATTN_NQ * ATTN_HD) + h * ATTN_HD + lane * 4u) = half4(ov);
+    #pragma unroll
+    for (uint j = 0; j < 3u; j++) {
+        const float4 ov = acc[j] * (1.0f / sum_e[j]);
+        const uint dst_off = m * (ATTN_NQ * ATTN_HD) + (h0 + j) * ATTN_HD + lane * 4u;
+        *(device float4 *) (A + a.out_off + dst_off) = ov;
+        if (a.out_h_off != 0u) {
+            *(device half4 *) (((device half *) (A + a.out_h_off)) + dst_off) = half4(ov);
+        }
     }
 }
 
-// Shared-KV GQA-3 Split-K Decode SDPA for long contexts (M = 1, k_end > 128):
+// Multi-Row Shared-KV GQA-3 Split-K SDPA for long contexts (M = 1..16, pos0 + M > 128):
 // Loads each K/V vector ONCE and updates all 3 Q heads sharing that KV head -> 3x less KV DRAM traffic!
-// Grid: (ATTN_NKV = 8, SPLITS = 16, 1), TG = 32
+// Grid: (ATTN_NKV = 8, SPLITS = 16, M), TG = 32
 struct SdpaSplitArgs {
-    uint q_off, part_off, out_off;
-    uint kv_off_lo, kv_off_hi, kv_cap, k_end;
+    uint q_off, part_off, out_off, out_h_off;
+    uint kv_off_lo, kv_off_hi, kv_cap, pos0;
     float scale;
 };
 
@@ -1230,20 +1503,22 @@ kernel void k_dory_nope_sdpa_splitk(
     device float * A [[buffer(2)]],
     device const half * KV [[buffer(3)]],
     constant SdpaSplitArgs & a [[buffer(5)]],
-    uint2 gid [[threadgroup_position_in_grid]],
+    uint3 gid [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
     const uint kvh   = gid.x;
     const uint s_idx = gid.y;
+    const uint m_row = gid.z;
     const uint h0    = kvh * 3u;
-    const uint chunk = (a.k_end + SPLITS - 1u) / SPLITS;
+    const uint k_end = a.pos0 + m_row + 1u;
+    const uint chunk = (k_end + SPLITS - 1u) / SPLITS;
     const uint p0    = s_idx * chunk;
-    const uint p1    = min(p0 + chunk, a.k_end);
+    const uint p1    = min(p0 + chunk, k_end);
 
     if (p0 >= p1) {
         #pragma unroll
         for (uint j = 0; j < 3u; j++) {
-            device float * part = A + a.part_off + ((h0 + j) * SPLITS + s_idx) * SPLIT_STRIDE;
+            device float * part = A + a.part_off + ((m_row * ATTN_NQ + h0 + j) * SPLITS + s_idx) * SPLIT_STRIDE;
             if (lane == 0) { part[ATTN_HD] = -1e30f; part[ATTN_HD + 1u] = 0.0f; }
             *(device float4 *) (part + lane * 4u) = float4(0.0f);
         }
@@ -1256,7 +1531,7 @@ kernel void k_dory_nope_sdpa_splitk(
     float4 acc[3]  = { float4(0.0f), float4(0.0f), float4(0.0f) };
     #pragma unroll
     for (uint j = 0; j < 3u; j++) {
-        qv[j] = (*(device const float4 *) (A + a.q_off + (h0 + j) * ATTN_HD + lane * 4u)) * a.scale;
+        qv[j] = (*(device const float4 *) (A + a.q_off + m_row * (ATTN_NQ * ATTN_HD) + (h0 + j) * ATTN_HD + lane * 4u)) * a.scale;
     }
 
     const ulong kv_base = (ulong(a.kv_off_hi) << 32) | ulong(a.kv_off_lo);
@@ -1280,24 +1555,26 @@ kernel void k_dory_nope_sdpa_splitk(
     }
     #pragma unroll
     for (uint j = 0; j < 3u; j++) {
-        device float * part = A + a.part_off + ((h0 + j) * SPLITS + s_idx) * SPLIT_STRIDE;
+        device float * part = A + a.part_off + ((m_row * ATTN_NQ + h0 + j) * SPLITS + s_idx) * SPLIT_STRIDE;
         *(device float4 *) (part + lane * 4u) = acc[j];
         if (lane == 0) { part[ATTN_HD] = max_s[j]; part[ATTN_HD + 1u] = sum_e[j]; }
     }
 }
 
-// Grid: (ATTN_NQ = 24, 1, 1), TG = 32
+// Grid: (ATTN_NQ = 24, M, 1), TG = 32
 kernel void k_dory_nope_sdpa_reduce(
     device float * A [[buffer(2)]],
     constant SdpaSplitArgs & a [[buffer(5)]],
-    uint h [[threadgroup_position_in_grid]],
+    uint2 gid [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
+    const uint h     = gid.x;
+    const uint m_row = gid.y;
     float max_s = -1e30f;
     float sum_e = 0.0f;
     float4 acc  = float4(0.0f);
     for (uint s_idx = 0; s_idx < SPLITS; s_idx++) {
-        device const float * part = A + a.part_off + (h * SPLITS + s_idx) * SPLIT_STRIDE;
+        device const float * part = A + a.part_off + ((m_row * ATTN_NQ + h) * SPLITS + s_idx) * SPLIT_STRIDE;
         const float pm = part[ATTN_HD];
         const float ps = part[ATTN_HD + 1u];
         if (ps <= 0.0f) continue;
@@ -1309,7 +1586,12 @@ kernel void k_dory_nope_sdpa_reduce(
         sum_e = sum_e * eo + ps * ec;
         max_s = nm;
     }
-    *(device float4 *) (A + a.out_off + h * ATTN_HD + lane * 4u) = acc * (1.0f / sum_e);
+    const float4 ov = acc * (1.0f / sum_e);
+    const uint dst_off = m_row * (ATTN_NQ * ATTN_HD) + h * ATTN_HD + lane * 4u;
+    *(device float4 *) (A + a.out_off + dst_off) = ov;
+    if (a.out_h_off != 0u) {
+        *(device half4 *) (((device half *) (A + a.out_h_off)) + dst_off) = half4(ov);
+    }
 }
 
 // ---- 9. LoopSeam Entry & StateUpdate + LoopSeam Exit ----
@@ -1472,4 +1754,252 @@ kernel void k_dory_argmax_stage2(
     if (tid == 0) {
         TOKS[1] = (bi == 0xFFFFFFFFu) ? 0u : bi;
     }
+}
+
+// Multi-Row Deterministic GPU Argmax (M = 1..16 verified rows simultaneously!)
+struct ArgmaxRowsArgs { uint val_off, idx_off, out_tok_off; };
+
+// Grid: (256, M, 1), TG = 256 -> covers M * 131,072 logits!
+kernel void k_dory_argmax_rows_s1(
+    device float * A [[buffer(2)]],
+    device const float * L [[buffer(4)]],
+    constant ArgmaxRowsArgs & a [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sv[8];
+    threadgroup uint  si[8];
+    const uint block = gid.x;
+    const uint row   = gid.y;
+    device const float * lrow = L + ulong(row) * 131072ul;
+    const uint i0 = block * 512u + uint(tid);
+    const uint i1 = i0 + 256u;
+    float bv = -INFINITY;
+    uint  bi = 0xFFFFFFFFu;
+    argmax_better(bv, bi, lrow[i0], i0);
+    argmax_better(bv, bi, lrow[i1], i1);
+    argmax_tg_reduce(bv, bi, sv, si, sg, lane);
+    if (tid == 0) {
+        A[a.val_off + row * 256u + block] = bv;
+        ((device uint *) (A + a.idx_off))[row * 256u + block] = bi;
+    }
+}
+
+// Grid: (1, M, 1), TG = 256 -> writes M winning token IDs to TOKS[out_tok_off + row]!
+kernel void k_dory_argmax_rows_s2(
+    device const float * A [[buffer(2)]],
+    constant ArgmaxRowsArgs & a [[buffer(5)]],
+    device uint * TOKS [[buffer(6)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sv[8];
+    threadgroup uint  si[8];
+    const uint row = gid.y;
+    float bv = A[a.val_off + row * 256u + uint(tid)];
+    uint  bi = ((device const uint *) (A + a.idx_off))[row * 256u + uint(tid)];
+    argmax_tg_reduce(bv, bi, sv, si, sg, lane);
+    if (tid == 0) {
+        TOKS[a.out_tok_off + row] = (bi == 0xFFFFFFFFu) ? 0u : bi;
+    }
+}
+
+// ============================================================================
+// 11. DoryDraftV1 Metal 4 Kernels (2-Layer, 768-dim, 12Q/4KV, hd=64, 8-pos Block)
+// ============================================================================
+constant uint DRAFT_DIM = 768;
+constant uint DRAFT_NQ  = 12;
+constant uint DRAFT_NKV = 4;
+constant uint DRAFT_HD  = 64;
+constant uint DRAFT_CTX_CAP = 256;
+
+// Capture post-residual hidden state (m, 3072) into TAPS_TMP[row, tap_idx, 3072] (only when drafter loaded!)
+// Grid: (H/256 = 12, m, 1), TG = 256
+struct TapCapArgs { uint src_off, dst_off, tap_idx; };
+kernel void k_dory_tap_capture(
+    device const float * A [[buffer(2)]],
+    device float * DA [[buffer(14)]],
+    constant TapCapArgs & a [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = gid.x * 256u + uint(tid);
+    const uint m = gid.y;
+    if (c >= H) return;
+    DA[a.dst_off + (m * 4u + a.tap_idx) * H + c] = A[a.src_off + m * H + c];
+}
+
+// FP16 Weight x FP32 Input Multi-Row GEMV for DoryDraftV1 (m_tokens = 1..16, 4 rows/TG)
+// Supports writing to DA (to_main_a == 0) OR main engine A + optional FP16 norm_h (to_main_a == 1)!
+// Grid: (ceil(rows / 4), 1, 1), TG = 128
+struct DraftGemvArgs {
+    uint w_off, in_off, out_off, out_h_off;
+    uint rows, cols, m_tokens, add_to_out, in_from_a, to_main_a;
+};
+kernel void k_dory_draft_gemv(
+    device float * A [[buffer(2)]],
+    device float * DA [[buffer(14)]],
+    device const half * DW [[buffer(15)]],
+    constant DraftGemvArgs & a [[buffer(5)]],
+    uint gid [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint r = gid * 4u + uint(sg);
+    if (r >= a.rows) return;
+    device const half * wrow = DW + ulong(a.w_off) + ulong(r) * ulong(a.cols);
+    device const float * X = (a.in_from_a != 0u) ? (A + a.in_off) : (DA + a.in_off);
+    float acc[16];
+    for (uint t = 0; t < a.m_tokens; t++) acc[t] = 0.0f;
+
+    for (uint i = uint(lane) * 8u; i < a.cols; i += 256u) {
+        const float4 wa = float4(*(device const half4 *) (wrow + i));
+        const float4 wb = float4(*(device const half4 *) (wrow + i + 4u));
+        for (uint t = 0; t < a.m_tokens; t++) {
+            device const float * xt = X + t * a.cols + i;
+            acc[t] += dot(wa, *(device const float4 *) xt) + dot(wb, *(device const float4 *) (xt + 4u));
+        }
+    }
+    for (uint t = 0; t < a.m_tokens; t++) acc[t] = simd_sum(acc[t]);
+    if (lane == 0) {
+        device float * dst = (a.to_main_a != 0u) ? (A + a.out_off) : (DA + a.out_off);
+        device half * dst_h = (a.out_h_off != 0u) ? ((device half *) (A + a.out_h_off)) : nullptr;
+        for (uint t = 0; t < a.m_tokens; t++) {
+            const uint idx = t * a.rows + r;
+            const float v = (a.add_to_out != 0u) ? (dst[idx] + acc[t]) : acc[t];
+            dst[idx] = v;
+            if (dst_h != nullptr) dst_h[idx] = half(v);
+        }
+    }
+}
+
+// 1-Simdgroup Zero-Shmem RMSNorm for DoryDraftV1 (dim = 64 or 768, eps = 1e-6!)
+// Grid: (n_vecs, 1, 1), TG = 32
+struct DraftNormArgs { uint in_off, out_off, w_off, dim; float eps; };
+kernel void k_dory_draft_rmsnorm(
+    device float * DA [[buffer(14)]],
+    device const float * DP [[buffer(16)]],
+    constant DraftNormArgs & a [[buffer(5)]],
+    uint vec_id [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    device const float * x = DA + a.in_off + ulong(vec_id) * ulong(a.dim);
+    device float * y       = DA + a.out_off + ulong(vec_id) * ulong(a.dim);
+    device const float * w = DP + a.w_off;
+    float ss = 0.0f;
+    for (uint i = uint(lane) * 2u; i < a.dim; i += 64u) {
+        const float2 v = *(device const float2 *) (x + i);
+        ss += dot(v, v);
+    }
+    const float r = rsqrt(simd_sum(ss) / float(a.dim) + a.eps);
+    for (uint i = uint(lane) * 2u; i < a.dim; i += 64u) {
+        const float2 v = *(device const float2 *) (x + i);
+        const float2 wv = *(device const float2 *) (w + i);
+        *(device float2 *) (y + i) = (v * r) * wv;
+    }
+}
+
+// Build 8-token draft block x_blk[0..8, 768]: row 0 = anc_h, rows 1..7 = mask_emb[0..7]
+// Grid: (3, 8, 1), TG = 256
+struct DraftBlkArgs { uint anc_off, mask_off, out_off; };
+kernel void k_dory_draft_build_blk(
+    device float * DA [[buffer(14)]],
+    device const float * DP [[buffer(16)]],
+    constant DraftBlkArgs & a [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = gid.x * 256u + uint(tid);
+    const uint m = gid.y;
+    if (c >= DRAFT_DIM) return;
+    DA[a.out_off + m * DRAFT_DIM + c] = (m == 0u) ? DA[a.anc_off + c] : DP[a.mask_off + (m - 1u) * DRAFT_DIM + c];
+}
+
+// Append `n_new` projected K/V rows into circular context ring buffer `ctx_kv[layer, cap=256, 256]`
+// Grid: (1, n_new, 1), TG = 256
+struct DraftRingArgs { uint src_off, dst_base, write_head, cap, dim; };
+kernel void k_dory_draft_ring_append(
+    device float * DA [[buffer(14)]],
+    constant DraftRingArgs & a [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = gid.x * 256u + uint(tid);
+    const uint r = gid.y;
+    if (c >= a.dim) return;
+    const uint slot = (a.write_head + r) % a.cap;
+    DA[a.dst_base + ulong(slot) * ulong(a.dim) + c] = DA[a.src_off + ulong(r) * ulong(a.dim) + c];
+}
+
+// SwiGLU activation: gate[i] = silu(gate[i]) * up[i]
+// Grid: (ceil(n / 256), 1, 1), TG = 256
+struct DraftSwigluArgs { uint gate_off, up_off, n_total; };
+kernel void k_dory_draft_swiglu(
+    device float * DA [[buffer(14)]],
+    constant DraftSwigluArgs & a [[buffer(5)]],
+    uint gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    const uint i = gid * 256u + uint(tid);
+    if (i >= a.n_total) return;
+    DA[a.gate_off + i] = silu_f(DA[a.gate_off + i]) * DA[a.up_off + i];
+}
+
+// Exact Interleaved-RoPE (base=100000.0) GQA-3 SDPA for DoryDraftV1 (12Q / 4KV, hd=64)
+// Lane l (0..31) holds exact RoPE pair (2*l, 2*l+1) -> ZERO shmem, ZERO RoPE shuffles!
+// Grid: (DRAFT_NQ = 12, M_blk = 8, 1), TG = 32
+struct DraftSdpaArgs {
+    uint q_off, blk_k_off, blk_v_off, ctx_k_base, ctx_v_base, out_off;
+    uint ctx_head, ctx_len, ctx_cap;
+};
+kernel void k_dory_draft_sdpa(
+    device float * DA [[buffer(14)]],
+    constant DraftSdpaArgs & a [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint h   = gid.x; // 0..11
+    const uint m   = gid.y; // 0..7
+    const uint kvh = h / 3u; // GQA-3 (12Q / 4KV)
+    const uint kv_dim = DRAFT_NKV * DRAFT_HD; // 256
+    const float inv_freq = pow(100000.0f, -float(uint(lane) * 2u) / float(DRAFT_HD));
+
+    const float2 q_raw = *(device const float2 *) (DA + a.q_off + m * DRAFT_DIM + h * DRAFT_HD + uint(lane) * 2u);
+    const float ang_q = float(a.ctx_len + m) * inv_freq;
+    const float cq = cos(ang_q), sq = sin(ang_q);
+    const float2 q_rot = float2(q_raw.x * cq - q_raw.y * sq, q_raw.x * sq + q_raw.y * cq) * 0.125f; // 64^-0.5
+
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    float2 acc  = float2(0.0f);
+    const uint total_k = a.ctx_len + m + 1u;
+
+    for (uint p = 0; p < total_k; p++) {
+        float2 k_raw, vv;
+        if (p < a.ctx_len) {
+            const uint slot = (a.ctx_head + p) % a.ctx_cap;
+            k_raw = *(device const float2 *) (DA + a.ctx_k_base + ulong(slot) * kv_dim + kvh * DRAFT_HD + uint(lane) * 2u);
+            vv    = *(device const float2 *) (DA + a.ctx_v_base + ulong(slot) * kv_dim + kvh * DRAFT_HD + uint(lane) * 2u);
+        } else {
+            const uint bm = p - a.ctx_len;
+            k_raw = *(device const float2 *) (DA + a.blk_k_off + bm * kv_dim + kvh * DRAFT_HD + uint(lane) * 2u);
+            vv    = *(device const float2 *) (DA + a.blk_v_off + bm * kv_dim + kvh * DRAFT_HD + uint(lane) * 2u);
+        }
+        const float ang_k = float(p) * inv_freq;
+        const float ck = cos(ang_k), sk = sin(ang_k);
+        const float2 k_rot = float2(k_raw.x * ck - k_raw.y * sk, k_raw.x * sk + k_raw.y * ck);
+        const float s  = simd_sum(dot(q_rot, k_rot));
+        const float nm = max(max_s, s);
+        const float eo = exp(max_s - nm);
+        const float ec = exp(s - nm);
+        acc   = acc * eo + vv * ec;
+        sum_e = sum_e * eo + ec;
+        max_s = nm;
+    }
+
+    *(device float2 *) (DA + a.out_off + m * DRAFT_DIM + h * DRAFT_HD + uint(lane) * 2u) = acc * (1.0f / sum_e);
 }

@@ -537,3 +537,302 @@ impl DoryLora {
         Ok(DoryLora { rank, alpha, scale, entries, sha256: actual_sha })
     }
 }
+
+// ============================================================================
+// `.dorysession` v1 (`DORYSN01`): Bit-Exact NoPE KV + FP32 GDP Prefill Mounts
+// Strictly separate from `.dorycart` v1 (`DORYCT01`, which stays 0-KV 12.75 MiB)!
+//   - Saves full FP32 GDP recurrent states (25.50 MiB @ K=2)
+//   - Saves full FP32 GDP conv history (4.38 MiB @ K=2)
+//   - Saves active FP16 NoPE KV cache (36 KiB/tok @ K=2; 576 MiB @ 16K tokens)
+//   - Trailer: 32-byte CommonCrypto SHA-256
+// ============================================================================
+
+pub const SESS_MAGIC: [u8; 8] = *b"DORYSN01";
+pub const SESS_VERSION: u32 = 1;
+pub const SESS_HEADER_BYTES: usize = 256;
+pub const SESS_TRAILER_BYTES: usize = 32;
+pub const SESS_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB (>200K tokens)
+
+#[derive(Debug, Clone)]
+pub struct SessionMeta {
+    pub num_loops: u32,
+    pub pos: u32,
+    pub flags: u32,
+    pub lora_rank: u32,
+    pub lora_scale: f32,
+    pub n_tokens_encoded: u64,
+    pub config_sha256: [u8; 32],
+    pub tokenizer_sha256: [u8; 32],
+    pub lora_sha256: [u8; 32],
+    pub quant_profile: String,
+    pub model_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+pub struct DorySession {
+    pub meta: SessionMeta,
+    pub gdp_slot_ids: Vec<u32>,
+    pub attn_slot_ids: Vec<u32>,
+    /// FP32 GDP recurrent states in GPU native `[slot, 96, 32, 64]` layout (bit-exact!)
+    pub gdp_ssm: Vec<f32>,
+    /// FP32 GDP conv histories `[slot, 3, 11264]` (bit-exact!)
+    pub gdp_conv: Vec<f32>,
+    /// FP16 NoPE KV payload: for each attn slot, `K[pos * 1024]` followed by `V[pos * 1024]` as raw u16 bits
+    pub kv_f16: Vec<u16>,
+    pub sha256: [u8; 32],
+}
+
+impl DorySession {
+    pub fn save(&self, path: &Path) -> std::io::Result<[u8; 32]> {
+        if !(1..=4).contains(&self.meta.num_loops) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid session num_loops"));
+        }
+        let exp_gdp = 12usize + 11 * (self.meta.num_loops as usize);
+        let exp_attn = 3usize + 3 * (self.meta.num_loops as usize);
+        if self.gdp_slot_ids.len() != exp_gdp || self.attn_slot_ids.len() != exp_attn {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "session slot count mismatch"));
+        }
+        let pos = self.meta.pos as usize;
+        let ssm_elems = exp_gdp.checked_mul(96 * 32 * 64).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "ssm overflow"))?;
+        let conv_elems = exp_gdp.checked_mul(3 * 11264).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "conv overflow"))?;
+        let kv_elems = exp_attn.checked_mul(2).and_then(|v| v.checked_mul(pos)).and_then(|v| v.checked_mul(1024))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "kv overflow"))?;
+        if self.gdp_ssm.len() != ssm_elems || self.gdp_conv.len() != conv_elems || self.kv_f16.len() != kv_elems {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "session payload length mismatch"));
+        }
+        let total_bytes = (SESS_HEADER_BYTES as u64)
+            .checked_add((exp_gdp as u64) * 4)
+            .and_then(|v| v.checked_add((exp_attn as u64) * 4))
+            .and_then(|v| v.checked_add((ssm_elems as u64) * 4))
+            .and_then(|v| v.checked_add((conv_elems as u64) * 4))
+            .and_then(|v| v.checked_add((kv_elems as u64) * 2))
+            .and_then(|v| v.checked_add(SESS_TRAILER_BYTES as u64))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "session size overflow"))?;
+        if total_bytes > SESS_MAX_FILE_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "session exceeds 8 GiB limit"));
+        }
+        if !self.meta.lora_scale.is_finite()
+            || self.gdp_ssm.iter().any(|v| !v.is_finite())
+            || self.gdp_conv.iter().any(|v| !v.is_finite())
+            || self.kv_f16.iter().any(|&h| (h & 0x7C00) == 0x7C00)
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing to save session with non-finite FP32/FP16 values"));
+        }
+
+        let mut hdr = [0u8; SESS_HEADER_BYTES];
+        hdr[0..8].copy_from_slice(&SESS_MAGIC);
+        hdr[8..12].copy_from_slice(&SESS_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&self.meta.num_loops.to_le_bytes());
+        hdr[16..20].copy_from_slice(&(self.gdp_slot_ids.len() as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&(self.attn_slot_ids.len() as u32).to_le_bytes());
+        hdr[24..28].copy_from_slice(&self.meta.pos.to_le_bytes());
+        hdr[28..32].copy_from_slice(&self.meta.flags.to_le_bytes());
+        hdr[32..36].copy_from_slice(&self.meta.lora_rank.to_le_bytes());
+        hdr[36..40].copy_from_slice(&self.meta.lora_scale.to_le_bytes());
+        hdr[40..48].copy_from_slice(&self.meta.n_tokens_encoded.to_le_bytes());
+        hdr[48..80].copy_from_slice(&self.meta.config_sha256);
+        hdr[80..112].copy_from_slice(&self.meta.tokenizer_sha256);
+        hdr[112..144].copy_from_slice(&self.meta.lora_sha256);
+        let qp = self.meta.quant_profile.as_bytes();
+        let qn = qp.len().min(32);
+        hdr[144..144 + qn].copy_from_slice(&qp[..qn]);
+        hdr[176..208].copy_from_slice(&self.meta.model_sha256);
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid session path"))?;
+        let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp)?;
+        let mut w = BufWriter::with_capacity(4 * 1024 * 1024, f);
+        let mut hasher = Sha256::new();
+
+        let write_and_hash = |w: &mut BufWriter<fs::File>, h: &mut Sha256, bytes: &[u8]| -> std::io::Result<()> {
+            w.write_all(bytes)?;
+            h.update(bytes);
+            Ok(())
+        };
+
+        write_and_hash(&mut w, &mut hasher, &hdr)?;
+        for &sid in &self.gdp_slot_ids {
+            write_and_hash(&mut w, &mut hasher, &sid.to_le_bytes())?;
+        }
+        for &sid in &self.attn_slot_ids {
+            write_and_hash(&mut w, &mut hasher, &sid.to_le_bytes())?;
+        }
+        let ssm_b: &[u8] = unsafe { std::slice::from_raw_parts(self.gdp_ssm.as_ptr() as *const u8, self.gdp_ssm.len() * 4) };
+        let conv_b: &[u8] = unsafe { std::slice::from_raw_parts(self.gdp_conv.as_ptr() as *const u8, self.gdp_conv.len() * 4) };
+        let kv_b: &[u8] = unsafe { std::slice::from_raw_parts(self.kv_f16.as_ptr() as *const u8, self.kv_f16.len() * 2) };
+        write_and_hash(&mut w, &mut hasher, ssm_b)?;
+        write_and_hash(&mut w, &mut hasher, conv_b)?;
+        write_and_hash(&mut w, &mut hasher, kv_b)?;
+
+        let digest = hasher.finalize();
+        w.write_all(&digest)?;
+        w.flush()?;
+        drop(w);
+        fs::rename(&tmp, path)?;
+        Ok(digest)
+    }
+
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let md = f.metadata()?;
+        if !md.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "session path is not a regular file"));
+        }
+        let file_len = md.len();
+        if file_len < (SESS_HEADER_BYTES + SESS_TRAILER_BYTES) as u64 || file_len > SESS_MAX_FILE_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid session file size"));
+        }
+        let mut r = BufReader::with_capacity(4 * 1024 * 1024, f);
+        let mut hdr = [0u8; SESS_HEADER_BYTES];
+        r.read_exact(&mut hdr)?;
+        if &hdr[0..8] != &SESS_MAGIC {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad .dorysession magic"));
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
+        let f32_at = |o: usize| f32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(hdr[o..o + 8].try_into().unwrap());
+
+        let version = u32_at(8);
+        if version != SESS_VERSION {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unsupported session version {version}")));
+        }
+        let num_loops = u32_at(12);
+        if !(1..=4).contains(&num_loops) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid num_loops {num_loops}")));
+        }
+        let n_gdp = u32_at(16) as usize;
+        let n_attn = u32_at(20) as usize;
+        let exp_gdp = 12usize + 11 * (num_loops as usize);
+        let exp_attn = 3usize + 3 * (num_loops as usize);
+        if n_gdp != exp_gdp || n_attn != exp_attn {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("session slot counts ({n_gdp},{n_attn}) != expected ({exp_gdp},{exp_attn}) for K={num_loops}"),
+            ));
+        }
+        let pos = u32_at(24);
+        let flags = u32_at(28);
+        if (flags & !CART_FLAG_HAS_LORA) != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unknown session flags"));
+        }
+        let lora_rank = u32_at(32);
+        let lora_scale = f32_at(36);
+        if !lora_scale.is_finite() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-finite session lora_scale"));
+        }
+        let n_tokens_encoded = u64_at(40);
+
+        let mut config_sha256 = [0u8; 32];
+        config_sha256.copy_from_slice(&hdr[48..80]);
+        let mut tokenizer_sha256 = [0u8; 32];
+        tokenizer_sha256.copy_from_slice(&hdr[80..112]);
+        let mut lora_sha256 = [0u8; 32];
+        lora_sha256.copy_from_slice(&hdr[112..144]);
+        let qp_raw = &hdr[144..176];
+        let qp_end = qp_raw.iter().position(|&b| b == 0).unwrap_or(32);
+        let quant_profile = String::from_utf8_lossy(&qp_raw[..qp_end]).into_owned();
+        let mut model_sha256 = [0u8; 32];
+        model_sha256.copy_from_slice(&hdr[176..208]);
+
+        let ssm_elems = n_gdp.checked_mul(96 * 32 * 64)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "ssm_elems overflow"))?;
+        let conv_elems = n_gdp.checked_mul(3 * 11264)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "conv_elems overflow"))?;
+        let kv_elems = n_attn
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(pos as usize))
+            .and_then(|v| v.checked_mul(1024))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "kv_elems overflow"))?;
+        let expected_len = (SESS_HEADER_BYTES as u64)
+            .checked_add((n_gdp as u64) * 4)
+            .and_then(|v| v.checked_add((n_attn as u64) * 4))
+            .and_then(|v| v.checked_add((ssm_elems as u64) * 4))
+            .and_then(|v| v.checked_add((conv_elems as u64) * 4))
+            .and_then(|v| v.checked_add((kv_elems as u64) * 2))
+            .and_then(|v| v.checked_add(SESS_TRAILER_BYTES as u64))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "session expected_len overflow"))?;
+        if expected_len > SESS_MAX_FILE_BYTES || file_len != expected_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("session size {file_len} != expected {expected_len}"),
+            ));
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(&hdr);
+
+        let mut gdp_slot_ids = vec![0u32; n_gdp];
+        let mut attn_slot_ids = vec![0u32; n_attn];
+        let mut tmp4 = [0u8; 4];
+        for s in &mut gdp_slot_ids {
+            r.read_exact(&mut tmp4)?;
+            hasher.update(&tmp4);
+            *s = u32::from_le_bytes(tmp4);
+        }
+        for s in &mut attn_slot_ids {
+            r.read_exact(&mut tmp4)?;
+            hasher.update(&tmp4);
+            *s = u32::from_le_bytes(tmp4);
+        }
+
+        let mut gdp_ssm = Vec::new();
+        gdp_ssm.try_reserve_exact(ssm_elems).map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "OOM allocating gdp_ssm"))?;
+        gdp_ssm.resize(ssm_elems, 0.0f32);
+        let mut gdp_conv = Vec::new();
+        gdp_conv.try_reserve_exact(conv_elems).map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "OOM allocating gdp_conv"))?;
+        gdp_conv.resize(conv_elems, 0.0f32);
+        let mut kv_f16 = Vec::new();
+        kv_f16.try_reserve_exact(kv_elems).map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "OOM allocating kv_f16"))?;
+        kv_f16.resize(kv_elems, 0u16);
+        unsafe {
+            let ssm_b = std::slice::from_raw_parts_mut(gdp_ssm.as_mut_ptr() as *mut u8, ssm_elems * 4);
+            r.read_exact(ssm_b)?;
+            hasher.update(ssm_b);
+            let conv_b = std::slice::from_raw_parts_mut(gdp_conv.as_mut_ptr() as *mut u8, conv_elems * 4);
+            r.read_exact(conv_b)?;
+            hasher.update(conv_b);
+            let kv_b = std::slice::from_raw_parts_mut(kv_f16.as_mut_ptr() as *mut u8, kv_elems * 2);
+            r.read_exact(kv_b)?;
+            hasher.update(kv_b);
+        }
+
+        let mut expected_sha = [0u8; 32];
+        r.read_exact(&mut expected_sha)?;
+        let actual_sha = hasher.finalize();
+        if actual_sha != expected_sha {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "session SHA-256 mismatch"));
+        }
+        if gdp_ssm.iter().any(|v| !v.is_finite()) || gdp_conv.iter().any(|v| !v.is_finite()) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-finite FP32 value in session GDP/conv"));
+        }
+        if kv_f16.iter().any(|&h| (h & 0x7C00) == 0x7C00) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-finite FP16 value in session KV"));
+        }
+
+        Ok(Self {
+            meta: SessionMeta {
+                num_loops, pos, flags, lora_rank, lora_scale, n_tokens_encoded,
+                config_sha256, tokenizer_sha256, lora_sha256, quant_profile, model_sha256,
+            },
+            gdp_slot_ids,
+            attn_slot_ids,
+            gdp_ssm,
+            gdp_conv,
+            kv_f16,
+            sha256: actual_sha,
+        })
+    }
+}

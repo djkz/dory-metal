@@ -35,6 +35,8 @@ def main() -> None:
     ap.add_argument("--bin", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--lora", required=True)
+    ap.add_argument("--draft", default=None)
+    ap.add_argument("--spec-lookup", action="store_true")
     ap.add_argument("--manifests", required=True)
     ap.add_argument("--port", type=int, default=18120)
     ap.add_argument("--out", required=True)
@@ -48,8 +50,11 @@ def main() -> None:
 
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="dory_m1c_iso_") as cdir:
+        cmd = [args.bin, "serve", "--model", args.model, "--lora", args.lora, "--cart-dir", cdir, "--port", str(args.port)]
+        if args.draft:
+            cmd += ["--draft", args.draft]
         proc = subprocess.Popen(
-            [args.bin, "serve", "--model", args.model, "--lora", args.lora, "--cart-dir", cdir, "--port", str(args.port)],
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -100,6 +105,8 @@ def main() -> None:
                     "max_tokens": int(q.get("max_new", 32)),
                     "temperature": 0.0,
                 }
+                if args.spec_lookup or args.draft:
+                    payload["spec_lookup"] = True
                 if q["cid"] is not None:
                     payload["cartridge"] = q["cid"]
                 r = post_json(f"{base}/v1/chat/completions", payload)
