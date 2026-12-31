@@ -6,19 +6,259 @@
 //!   - Fallible depth-limited JSON parsing (`parse_json_checked`) + typed field checks (zero server panics).
 //!   - Request header/body limits (`64 KiB` / `4 MiB`), socket timeouts (`30s`), and fallible KV growth.
 
-use crate::cartridge::{hex_digest, resolve_safe_cart_path, DoryCartridge};
-use crate::convert::{parse_json_checked, JVal};
+use crate::cartridge::{
+    estimate_session_file_bytes, hex_digest, resolve_safe_cart_path, resolve_safe_session_path,
+    DoryCartridge, DorySession,
+};
+use crate::convert::{parse_json_checked_strict, JVal};
 use crate::engine::{DoryEngine, MAX_LOOPS};
 use crate::spec::{AdaptiveK, DualSamDrafter};
 use crate::tokenizer::Tokenizer;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_HTTP_MAX_TOKENS: usize = 4096;
+const MAX_CART_CACHE: usize = 16;
+const MAX_CART_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SESS_CACHE: usize = 4;
+const MAX_SESS_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_HTTP_SESSION_BYTES: u64 = MAX_SESS_CACHE_BYTES;
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+fn stamp_from_file(path: &Path, f: &fs::File) -> std::io::Result<FileStamp> {
+    let md = f.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "mount path is not a regular file"));
+    }
+    Ok(FileStamp {
+        path: path.to_path_buf(),
+        dev: md.dev(),
+        ino: md.ino(),
+        len: md.len(),
+        mtime_sec: md.mtime(),
+        mtime_nsec: md.mtime_nsec(),
+        ctime_sec: md.ctime(),
+        ctime_nsec: md.ctime_nsec(),
+    })
+}
+
+fn open_nofollow_stamped(path: &Path) -> Result<(fs::File, FileStamp), String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let st = stamp_from_file(path, &f).map_err(|e| e.to_string())?;
+    Ok((f, st))
+}
+
+struct MountCache {
+    carts: Vec<(FileStamp, DoryCartridge)>,
+    cart_bytes: u64,
+    sessions: Vec<(FileStamp, DorySession)>,
+    sess_bytes: u64,
+}
+
+impl MountCache {
+    fn new() -> Self {
+        Self { carts: Vec::new(), cart_bytes: 0, sessions: Vec::new(), sess_bytes: 0 }
+    }
+
+    fn mount_cart(&mut self, eng: &mut DoryEngine, path: &Path, num_loops: usize, adapter: bool) -> Result<(), String> {
+        let (f, st) = open_nofollow_stamped(path)?;
+        if let Some(pos) = self.carts.iter().position(|(k, _)| *k == st) {
+            let entry = self.carts.remove(pos);
+            self.carts.push(entry);
+            return eng.mount_cartridge(&self.carts.last().unwrap().1, num_loops, adapter);
+        }
+        // Evict stale same-path entry & make room BEFORE loading (bounded RAM!)
+        self.evict_cart_path(path);
+        let cacheable = st.len <= MAX_CART_CACHE_BYTES;
+        if cacheable {
+            while !self.carts.is_empty() && (self.carts.len() >= MAX_CART_CACHE || self.cart_bytes.saturating_add(st.len) > MAX_CART_CACHE_BYTES) {
+                let (old, _) = self.carts.remove(0);
+                self.cart_bytes = self.cart_bytes.saturating_sub(old.len);
+            }
+        }
+        let f_check = f.try_clone().map_err(|e| e.to_string())?;
+        let cart = DoryCartridge::load_from_file(f).map_err(|e| e.to_string())?;
+        // Validate compatibility via mount BEFORE retaining in cache!
+        eng.mount_cartridge(&cart, num_loops, adapter)?;
+        if cacheable && stamp_from_file(path, &f_check).ok().as_ref() == Some(&st) {
+            self.cart_bytes = self.cart_bytes.saturating_add(st.len);
+            self.carts.push((st, cart));
+        }
+        Ok(())
+    }
+
+    fn make_sess_room(&mut self, incoming_bytes: u64) {
+        while !self.sessions.is_empty()
+            && (self.sessions.len() >= MAX_SESS_CACHE
+                || self.sess_bytes.saturating_add(incoming_bytes) > MAX_SESS_CACHE_BYTES)
+        {
+            let (old, _) = self.sessions.remove(0);
+            self.sess_bytes = self.sess_bytes.saturating_sub(old.len);
+        }
+    }
+
+    fn mount_session(&mut self, eng: &mut DoryEngine, path: &Path, num_loops: usize, adapter: bool) -> Result<(), String> {
+        let (f, st) = open_nofollow_stamped(path)?;
+        if st.len > MAX_HTTP_SESSION_BYTES {
+            return Err(format!(
+                "session file size ({} MiB) exceeds HTTP limit ({} MiB)",
+                st.len >> 20,
+                MAX_HTTP_SESSION_BYTES >> 20
+            ));
+        }
+        if let Some(pos) = self.sessions.iter().position(|(k, _)| *k == st) {
+            let entry = self.sessions.remove(pos);
+            self.sessions.push(entry);
+            return eng.mount_session(&self.sessions.last().unwrap().1, num_loops, adapter);
+        }
+        // Evict stale same-path entry & make room BEFORE loading (bounded <= 512 MiB RAM!)
+        self.evict_sess_path(path);
+        self.make_sess_room(st.len);
+        let f_check = f.try_clone().map_err(|e| e.to_string())?;
+        let sess = DorySession::load_from_file(f).map_err(|e| e.to_string())?;
+        // Validate compatibility via mount BEFORE retaining in cache!
+        eng.mount_session(&sess, num_loops, adapter)?;
+        if stamp_from_file(path, &f_check).ok().as_ref() == Some(&st) {
+            self.sess_bytes = self.sess_bytes.saturating_add(st.len);
+            self.sessions.push((st, sess));
+        }
+        Ok(())
+    }
+
+    fn evict_cart_path(&mut self, path: &Path) {
+        self.carts.retain(|(k, _)| {
+            if k.path == path {
+                self.cart_bytes = self.cart_bytes.saturating_sub(k.len);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn evict_sess_path(&mut self, path: &Path) {
+        self.sessions.retain(|(k, _)| {
+            if k.path == path {
+                self.sess_bytes = self.sess_bytes.saturating_sub(k.len);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn invalidate(&mut self, path: &Path) {
+        self.evict_cart_path(path);
+        self.evict_sess_path(path);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route<'a> {
+    Bare,
+    Deslop,
+    Cartridge(&'a str),
+    Session(&'a str),
+}
+
+fn resolve_route<'a>(
+    req_model: Option<&'a str>,
+    explicit_deslop: Option<bool>,
+    explicit_cart: Option<&'a str>,
+    explicit_sess: Option<&'a str>,
+) -> Result<Route<'a>, String> {
+    let mut alias_deslop = false;
+    let mut alias_cart: Option<&'a str> = None;
+    let mut alias_sess: Option<&'a str> = None;
+
+    if let Some(m) = req_model {
+        if m == "dory:deslop" {
+            alias_deslop = true;
+        } else if let Some(cn) = m.strip_prefix("cart:") {
+            if cn.is_empty() {
+                return Err("empty cartridge name in model alias 'cart:'".into());
+            }
+            alias_cart = Some(cn);
+        } else if let Some(sn) = m.strip_prefix("session:") {
+            if sn.is_empty() {
+                return Err("empty session name in model alias 'session:'".into());
+            }
+            alias_sess = Some(sn);
+        }
+    }
+
+    if alias_deslop && explicit_deslop == Some(false) {
+        return Err("conflicting selectors: model='dory:deslop' with deslop=false".into());
+    }
+    let want_deslop = alias_deslop || explicit_deslop == Some(true);
+
+    let cart_name = match (alias_cart, explicit_cart) {
+        (Some(a), Some(b)) if a != b => return Err(format!("conflicting cartridge selectors: model='cart:{a}' vs cartridge='{b}'")),
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let sess_name = match (alias_sess, explicit_sess) {
+        (Some(a), Some(b)) if a != b => return Err(format!("conflicting session selectors: model='session:{a}' vs session='{b}'")),
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let n_modes = (want_deslop as u8) + (cart_name.is_some() as u8) + (sess_name.is_some() as u8);
+    if n_modes > 1 {
+        return Err("conflicting selectors: specify at most one of cartridge, session, or deslop".into());
+    }
+    if want_deslop {
+        Ok(Route::Deslop)
+    } else if let Some(c) = cart_name {
+        Ok(Route::Cartridge(c))
+    } else if let Some(s) = sess_name {
+        Ok(Route::Session(s))
+    } else {
+        Ok(Route::Bare)
+    }
+}
+
+fn list_mounts(dir: &Path, ext: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else { return names; };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(md) = fs::symlink_metadata(&p) else { continue; };
+        if md.file_type().is_symlink() || !md.is_file() { continue; }
+        if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if !stem.is_empty() && stem.len() <= 64 && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                    names.push(stem.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
 
 pub struct Rng(u64);
 impl Rng {
@@ -399,6 +639,12 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Opt
 pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, default_loops: usize, cart_dir: Option<&Path>) {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).expect("failed to bind HTTP server");
+    let pinned_dir: Option<PathBuf> = cart_dir.map(|d| {
+        fs::create_dir_all(d).expect("failed to prepare --cart-dir");
+        fs::canonicalize(d).expect("failed to canonicalize --cart-dir")
+    });
+    let cart_dir = pinned_dir.as_deref();
+    let mut mounts = MountCache::new();
     eprintln!(
         "[dory-metal serve] listening on http://{addr} | quant={} | lora_loaded={} | default_loops={default_loops} | cart_dir={:?}",
         eng.quant_profile, eng.lora_loaded, cart_dir
@@ -465,10 +711,101 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
 
         if method == "GET" && path == "/health" {
             let resp = format!(
-                "{{\"status\":\"ok\",\"model\":\"Marlin-4B-Dory\",\"quant\":{},\"lora_loaded\":{},\"default_loops\":{},\"cartridges_enabled\":{}}}",
-                json_escape(&eng.quant_profile), eng.lora_loaded, default_loops, cart_dir.is_some()
+                "{{\"status\":\"ok\",\"model\":\"Marlin-4B-Dory\",\"quant\":{},\"lora_loaded\":{},\"default_loops\":{},\"cartridges_enabled\":{},\"sessions_enabled\":{}}}",
+                json_escape(&eng.quant_profile), eng.lora_loaded, default_loops, cart_dir.is_some(), cart_dir.is_some()
             );
             send_json(&mut stream, "200 OK", &resp);
+            continue;
+        }
+
+        if method == "GET" && path == "/v1/models" {
+            let mut ids: Vec<String> = vec!["Marlin-4B-Dory".to_string(), "dory:deslop".to_string()];
+            if let Some(cdir) = cart_dir {
+                for n in list_mounts(cdir, "dorycart") { ids.push(format!("cart:{n}")); }
+                for n in list_mounts(cdir, "dorysession") { ids.push(format!("session:{n}")); }
+            }
+            let data: Vec<String> = ids
+                .iter()
+                .map(|id| format!("{{\"id\":{},\"object\":\"model\",\"owned_by\":\"dory-metal\"}}", json_escape(id)))
+                .collect();
+            let resp = format!("{{\"object\":\"list\",\"data\":[{}]}}", data.join(","));
+            send_json(&mut stream, "200 OK", &resp);
+            continue;
+        }
+
+        if method == "POST" && path == "/v1/session/save" {
+            let Some(cdir) = cart_dir else {
+                send_err(&mut stream, "403 Forbidden", "session API disabled; start server with --cart-dir DIR");
+                continue;
+            };
+            let j = match parse_json_checked_strict(&body) {
+                Ok(v) if matches!(v, JVal::Obj(_)) => v,
+                Ok(_) => { send_err(&mut stream, "400 Bad Request", "JSON body must be an object"); continue; }
+                Err(e) => { send_err(&mut stream, "400 Bad Request", &e); continue; }
+            };
+            let Some(text) = j.get("text").and_then(|v| v.opt_str()).filter(|s| !s.is_empty()) else {
+                send_err(&mut stream, "400 Bad Request", "non-empty string field 'text' required");
+                continue;
+            };
+            let Some(out_name) = j.get("name").and_then(|v| v.opt_str()) else {
+                send_err(&mut stream, "400 Bad Request", "string field 'name' ([A-Za-z0-9_-]{1,64}) required");
+                continue;
+            };
+            let out_path = match resolve_safe_session_path(cdir, out_name) {
+                Ok(p) => p,
+                Err(e) => { send_err(&mut stream, "400 Bad Request", &e); continue; }
+            };
+            let num_loops = match j.get("num_loops") {
+                None => default_loops,
+                Some(v) => match v.opt_u64() {
+                    Some(k) if (1..=MAX_LOOPS as u64).contains(&k) => k as usize,
+                    _ => { send_err(&mut stream, "400 Bad Request", "num_loops must be integer 1..=4"); continue; }
+                },
+            };
+            let use_adapter = match j.get("adapter") {
+                None => false,
+                Some(v) => match v.opt_bool() {
+                    Some(b) => b,
+                    None => { send_err(&mut stream, "400 Bad Request", "adapter must be boolean"); continue; }
+                },
+            };
+            if use_adapter && !eng.lora_loaded {
+                send_err(&mut stream, "400 Bad Request", "adapter=true requested but no .dorylora is loaded");
+                continue;
+            }
+            let prompt_ids = tok.encode(text, true);
+            let est_bytes = match estimate_session_file_bytes(num_loops, prompt_ids.len()) {
+                Some(est) if est <= MAX_HTTP_SESSION_BYTES => est,
+                _ => {
+                    send_err(&mut stream, "413 Payload Too Large", "projected session size exceeds HTTP 512 MiB limit");
+                    continue;
+                }
+            };
+            mounts.evict_sess_path(&out_path);
+            mounts.make_sess_room(est_bytes);
+            eng.set_lora_enabled(use_adapter);
+            eng.reset_all();
+            let t0 = Instant::now();
+            if let Err(e) = eng.try_forward(&prompt_ids, num_loops, false) {
+                send_err(&mut stream, "503 Service Unavailable", &e);
+                continue;
+            }
+            let sess = match eng.try_export_session(num_loops) {
+                Ok(s) => s,
+                Err(e) => { send_err(&mut stream, "500 Internal Server Error", &e); continue; }
+            };
+            match sess.save(&out_path) {
+                Ok(sha) => {
+                    mounts.invalidate(&out_path);
+                    let resp = format!(
+                        "{{\"status\":\"ok\",\"name\":{},\"tokens\":{},\"elapsed_ms\":{:.1},\"sha256\":{}}}",
+                        json_escape(out_name), prompt_ids.len(),
+                        t0.elapsed().as_secs_f64() * 1000.0, json_escape(&hex_digest(&sha))
+                    );
+                    send_json(&mut stream, "200 OK", &resp);
+                }
+                Err(e) => send_err(&mut stream, "500 Internal Server Error", &e.to_string()),
+            }
             continue;
         }
 
@@ -477,7 +814,7 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
                 send_err(&mut stream, "403 Forbidden", "cartridge API disabled; start server with --cart-dir DIR");
                 continue;
             };
-            let j = match parse_json_checked(&body) {
+            let j = match parse_json_checked_strict(&body) {
                 Ok(v) if matches!(v, JVal::Obj(_)) => v,
                 Ok(_) => { send_err(&mut stream, "400 Bad Request", "JSON body must be an object"); continue; }
                 Err(e) => { send_err(&mut stream, "400 Bad Request", &e); continue; }
@@ -563,6 +900,7 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
             let cart = eng.export_cartridge(num_loops, total_tokens);
             match cart.save(&out_path) {
                 Ok(sha) => {
+                    mounts.invalidate(&out_path);
                     let resp = format!(
                         "{{\"status\":\"ok\",\"name\":{},\"slots\":{},\"tokens\":{},\"elapsed_ms\":{:.1},\"sha256\":{}}}",
                         json_escape(out_name), cart.slot_ids.len(), prompt_ids.len(),
@@ -576,7 +914,7 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
         }
 
         if method == "POST" && path == "/v1/chat/completions" {
-            let j = match parse_json_checked(&body) {
+            let j = match parse_json_checked_strict(&body) {
                 Ok(v) if matches!(v, JVal::Obj(_)) => v,
                 Ok(_) => { send_err(&mut stream, "400 Bad Request", "JSON body must be an object"); continue; }
                 Err(e) => { send_err(&mut stream, "400 Bad Request", &e); continue; }
@@ -630,23 +968,41 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
                     None => { send_err(&mut stream, "400 Bad Request", "thinking must be boolean"); continue; }
                 },
             };
-            let deslop = match j.get("deslop") {
-                None => false,
+            let req_model = match j.get("model") {
+                None | Some(JVal::Null) => None,
+                Some(v) => match v.opt_str() {
+                    Some(s) if !s.is_empty() => Some(s),
+                    _ => { send_err(&mut stream, "400 Bad Request", "model must be non-empty string"); continue; }
+                },
+            };
+            let explicit_deslop = match j.get("deslop") {
+                None => None,
                 Some(v) => match v.opt_bool() {
-                    Some(b) => b,
+                    Some(b) => Some(b),
                     None => { send_err(&mut stream, "400 Bad Request", "deslop must be boolean"); continue; }
                 },
             };
-            let cart_name = match j.get("cartridge") {
+            let explicit_cart = match j.get("cartridge") {
                 None => None,
                 Some(v) => match v.opt_str() {
                     Some(s) if !s.is_empty() => Some(s),
-                    Some(_) => None,
-                    None => { send_err(&mut stream, "400 Bad Request", "cartridge must be string"); continue; }
+                    _ => { send_err(&mut stream, "400 Bad Request", "cartridge must be non-empty string"); continue; }
                 },
             };
+            let explicit_sess = match j.get("session") {
+                None => None,
+                Some(v) => match v.opt_str() {
+                    Some(s) if !s.is_empty() => Some(s),
+                    _ => { send_err(&mut stream, "400 Bad Request", "session must be non-empty string"); continue; }
+                },
+            };
+            let route = match resolve_route(req_model, explicit_deslop, explicit_cart, explicit_sess) {
+                Ok(r) => r,
+                Err(e) => { send_err(&mut stream, "400 Bad Request", &e); continue; }
+            };
+            let deslop = matches!(route, Route::Deslop);
             let adapter = match j.get("adapter") {
-                None => cart_name.is_some() && eng.lora_loaded,
+                None => matches!(route, Route::Cartridge(_)) && eng.lora_loaded,
                 Some(v) => match v.opt_bool() {
                     Some(b) => b,
                     None => { send_err(&mut stream, "400 Bad Request", "adapter must be boolean"); continue; }
@@ -656,30 +1012,15 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
                 send_err(&mut stream, "400 Bad Request", "adapter=true requested but no .dorylora is loaded");
                 continue;
             }
-            eng.set_lora_enabled(adapter);
+            let spec_req = match j.get("spec_lookup") {
+                None => deslop || eng.draft_loaded,
+                Some(v) => match v.opt_bool() {
+                    Some(b) => b,
+                    None => { send_err(&mut stream, "400 Bad Request", "spec_lookup must be boolean"); continue; }
+                },
+            };
 
-            if let Some(cname) = cart_name {
-                let Some(cdir) = cart_dir else {
-                    send_err(&mut stream, "403 Forbidden", "cartridge API disabled; start server with --cart-dir DIR");
-                    continue;
-                };
-                let cpath = match resolve_safe_cart_path(cdir, cname) {
-                    Ok(p) => p,
-                    Err(e) => { send_err(&mut stream, "400 Bad Request", &e); continue; }
-                };
-                match DoryCartridge::load(&cpath) {
-                    Ok(c) => {
-                        if let Err(e) = eng.mount_cartridge(&c, num_loops, adapter) {
-                            send_err(&mut stream, "400 Bad Request", &e);
-                            continue;
-                        }
-                    }
-                    Err(e) => { send_err(&mut stream, "400 Bad Request", &e.to_string()); continue; }
-                }
-            } else {
-                eng.reset_all();
-            }
-
+            // Validate and tokenize prompt BEFORE touching mount cache or GPU state!
             let prompt_ids = if let Some(rp) = j.get("raw_prompt").and_then(|v| v.opt_str()).filter(|s| !s.is_empty()) {
                 tok.encode(rp, true)
             } else {
@@ -700,20 +1041,51 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
                     send_err(&mut stream, "400 Bad Request", "each message must have string 'role' and 'content'");
                     continue;
                 }
-                if !has_sys && (deslop || cart_name.is_none()) {
+                if !has_sys && matches!(route, Route::Bare | Route::Deslop) {
                     let sys = if deslop { DESLOP_SYSTEM } else { "You are a helpful assistant." };
                     chat = format!("<|im_start|>system\n{sys}<|im_end|>\n{chat}");
                 }
                 chat.push_str(if thinking { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think></think>" });
                 tok.encode(&chat, true)
             };
-            let spec_req = match j.get("spec_lookup") {
-                None => deslop || eng.draft_loaded,
-                Some(v) => match v.opt_bool() {
-                    Some(b) => b,
-                    None => { send_err(&mut stream, "400 Bad Request", "spec_lookup must be boolean"); continue; }
-                },
-            };
+
+            eng.set_lora_enabled(adapter);
+
+            let t_mount = Instant::now();
+            match route {
+                Route::Cartridge(cname) => {
+                    let Some(cdir) = cart_dir else {
+                        send_err(&mut stream, "403 Forbidden", "cartridge API disabled; start server with --cart-dir DIR");
+                        continue;
+                    };
+                    let cpath = match resolve_safe_cart_path(cdir, cname) {
+                        Ok(p) => p,
+                        Err(e) => { send_err(&mut stream, "400 Bad Request", &e); continue; }
+                    };
+                    if let Err(e) = mounts.mount_cart(eng, &cpath, num_loops, adapter) {
+                        send_err(&mut stream, "400 Bad Request", &e);
+                        continue;
+                    }
+                }
+                Route::Session(sname) => {
+                    let Some(cdir) = cart_dir else {
+                        send_err(&mut stream, "403 Forbidden", "session API disabled; start server with --cart-dir DIR");
+                        continue;
+                    };
+                    let spath = match resolve_safe_session_path(cdir, sname) {
+                        Ok(p) => p,
+                        Err(e) => { send_err(&mut stream, "400 Bad Request", &e); continue; }
+                    };
+                    if let Err(e) = mounts.mount_session(eng, &spath, num_loops, adapter) {
+                        send_err(&mut stream, "400 Bad Request", &e);
+                        continue;
+                    }
+                }
+                Route::Bare | Route::Deslop => {
+                    eng.reset_all();
+                }
+            }
+            let mount_ms = t_mount.elapsed().as_secs_f64() * 1000.0;
             let gen_res = if temp <= 0.0 && spec_req {
                 try_generate_tokens_lookup_spec(eng, tok, &prompt_ids, num_loops, max_tokens, 15, false)
                     .map(|(g, p, d, _)| (g, p, d))
@@ -724,9 +1096,15 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
                 Ok((gen_ids, pre_s, dec_s)) => {
                     let text = tok.decode(&gen_ids, true).trim().to_string();
                     let tok_s = if dec_s > 0.0 { gen_ids.len() as f64 / dec_s } else { 0.0 };
+                    let resp_model = match route {
+                        Route::Bare => "Marlin-4B-Dory".to_string(),
+                        Route::Deslop => "dory:deslop".to_string(),
+                        Route::Cartridge(c) => format!("cart:{c}"),
+                        Route::Session(s) => format!("session:{s}"),
+                    };
                     let resp = format!(
-                        "{{\"id\":\"dory-1\",\"object\":\"chat.completion\",\"model\":\"Marlin-4B-Dory\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"prefill_ms\":{:.1},\"decode_tok_s\":{:.1},\"num_loops\":{},\"adapter\":{}}}}}",
-                        json_escape(&text), prompt_ids.len(), gen_ids.len(), pre_s * 1000.0, tok_s, num_loops, adapter
+                        "{{\"id\":\"dory-1\",\"object\":\"chat.completion\",\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"mount_ms\":{:.2},\"prefill_ms\":{:.1},\"decode_tok_s\":{:.1},\"num_loops\":{},\"adapter\":{}}}}}",
+                        json_escape(&resp_model), json_escape(&text), prompt_ids.len(), gen_ids.len(), mount_ms, pre_s * 1000.0, tok_s, num_loops, adapter
                     );
                     send_json(&mut stream, "200 OK", &resp);
                 }

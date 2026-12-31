@@ -21,7 +21,7 @@ Zero external runtime dependencies beyond `objc2` / `objc2-metal` / `libc` — i
 - **All-Row `M=1..16` Speculative Verifier + 1-Slot Ping-Pong GDP `rs_replay`:**
   - Zero `30 MiB` snapshot copies and zero replay forward passes on partial acceptance; lazy-allocated ping-pong replay buffers (`0 B` when speculation is unused) with fail-closed `flush_pending_gdp()` before cartridge/session export, adapter switch, or reset.
   - **DualSAM Zero-Training Prompt/Output Lookup (`--spec-lookup`):** Suffix-automaton drafter indexing ONLY the current request's formatted prompt and committed outputs (NEVER cartridge source documents), paired with `AdaptiveK`.
-  - **Neural `DoryDraftV1` Runtime (`--draft FILE.dorydraft`):** 2-layer, `768`-dim (`12Q/4KV`, `hd=64`, interleaved RoPE `base=100000`, SwiGLU `2048`) 8-position causal masked-block drafter tapping post-GDP layers `L11, L37_p0, L37_p1, L50` and sharing target `embed_tokens` + `lm_head` (`1.37 ms/call` on `q8_0`, `1.89 ms/call` on `bf16` for 7 draft tokens).
+  - **Neural `DoryDraftV1` Runtime (`--draft FILE.dorydraft`):** 2-layer, `768`-dim (`12Q/4KV`, `hd=64`, interleaved RoPE `base=100000`, SwiGLU `2048`, `26.75M` params) 8-position causal masked-block drafter tapping post-GDP layers `L11, L37_p0, L37_p1, L50` and sharing target `embed_tokens` + `lm_head` (`1.44 ms/call` on `q8_0`, `1.93 ms/call` on `bf16` for 7 draft tokens). Trained via pure on-policy soft-KL distillation (`A11_final`: `2.17M` supervised / `3.10M` total tokens across `11,600` unique Marlin-4B-Dory rollouts + `15%` mounted 0-KV cartridges, hitting **`CLEAN_MEAN M4 = 1.929` / `M8 = 1.995`**, **`CODE M4 = 2.016` / `M8 = 2.090`**, **`PROSE M4 = 1.842` / `M8 = 1.900`**, **`CART_M8 = 4.265`** on a 100% sealed zero-leakage dev eval).
   - **Precision Note:** `M <= 4` (`--exact-verify`) runs FP32-activation GEMV matching scalar `M=1` precision (`~1e-4` max logit diff); `M = 5..16` uses FP16-input Metal 4 Neural Accelerators (`~1e-2` logit tolerance). Every accepted token is strictly target-verified.
 - **Multi-Row Shared-KV NoPE GQA-3 FlashAttention + Lazy Geometric KV Growth:** Loads each K/V vector once for all 3 query heads (`3×` less KV DRAM traffic) across both short-context/prefill and `M=1..16` 16-way Split-K (`pos0 + M > 128`), with automatic `2×` GPU-blitted KV growth starting from `2,048` tokens (zero artificial `--ctx` cap).
 - **`.dorysession` v1 (`DORYSN01`) Bit-Exact NoPE KV Prefill Mounts:** Separate from `.dorycart` v1 (`12.75 MiB` 0-KV), saves FP32 GDP (`25.5 MiB`) + FP32 conv (`4.4 MiB`) + FP16 NoPE KV (`36 KiB/tok` @ `K=2`) with SHA-256 verification and strict ABI/hash/NaN checks — reloads `16,384` tokens (`605.9 MiB`) from NVMe in **`293.9 ms` (`35.4×` faster than `10.42s` cold prefill)** with **`0/131,072` bit drift**.
@@ -38,9 +38,13 @@ Primary Studio profiles are **`q8_0`** (default, near-lossless `4.19 GiB`) and *
 | **`bf16`** *(lossless ref)* | **`7.67 GiB`** | `7.94 GiB` | **`46.6 tok/s`** (`21.5 ms`) | **`20.9 ms`** (`0.95×` of `M=1`!, `191.6 t/s`) | `30.8 ms` (`519.0 t/s`) | **`157.9 tok/s`** (`3.36×`, `exact_match=true`) | **`0 / 2,097,152`** |
 | `q4k_fast` *(compact 16GB)* | `2.71 GiB` | `2.98 GiB` | `123.6 tok/s` (`8.1 ms`) | `13.2 ms` (`303.6 t/s`) | `21.8 ms` (`734.5 t/s`) | `269.4 tok/s` (`2.18×`, `exact_match=true`) | `0 / 2,097,152` |
 
-- **`.dorysession` v1 Bit-Exact Reload (`K=2`):**
+- **`DoryDraftV1` (`A11_final`) Live Speculative Decode (`K=2`, `exact_match=true` on all runs):**
+  - **`q8_0`:** Code **`104.8 tok/s`** (`1.29×`, `E[L]=1.76`), Deslop **`193.6 tok/s`** (`2.38×`, `E[L]=3.63`), 5,018-token mounted `.dorysession` blog decode **`120.0 tok/s`**, full 370-Q 4-phase zero-KV `M-1c` acceptance **`62.8s` (`35.3s` read, `18/18` metrics identical to scalar)**.
+  - **`bf16`:** Prose **`54.3 tok/s`** (`1.18×`), Code **`75.4 tok/s`** (`1.60×`, `E[L]=1.76`), Deslop **`141.4 tok/s`** (`3.11×`, `E[L]=3.63`).
+- **`.dorysession` v1 Bit-Exact Reload (`K=2`) & Cached HTTP Mount Switching:**
   - `4,096` tokens (`173.9 MiB`): **`77.2 ms`** NVMe reload + mount vs `1,606.2 ms` cold prefill (**`20.8×` faster**, `0/131,072` bit diff).
   - `16,384` tokens (`605.9 MiB`): **`293.9 ms`** NVMe reload + mount vs `10,415.2 ms` cold prefill (**`35.4×` faster**, `0/131,072` bit diff).
+  - **In-RAM LRU `MountCache` (`--cart-dir`, `256 MiB` carts / `512 MiB` sessions):** Warm per-request swap takes **`1.83 ms`** (`.dorycart`, `12.75 MiB`) and **`3.23 ms`** (`.dorysession`, `5,018`t / `206.3 MiB`) with bit-exact zero cross-request bleed.
 - **4-Phase Zero-KV `M-1c` Acceptance Suite (`256` cartridges, `38` online updates, `370` blind 0-KV queries):**
 
 | Acceptance Metric | PyTorch BF16 `M-1c` (RTX 4080, `14m 51s`) | `dory-metal` `q8_0` (`64.9s`) |
@@ -119,14 +123,24 @@ cargo build --release
 pbpaste | ./target/release/dory-metal deslop --model marlin-4b-dory-q8_0.gguf --spec-lookup | pbcopy
 ```
 
-### 6. OpenAI-Compatible HTTP Server + Cartridge API
+### 6. OpenAI-Compatible HTTP Server + Fast Per-Request Mount Switching (`<5 ms` cached)
 ```bash
 ./target/release/dory-metal serve \
   --model marlin-4b-dory-q8_0.gguf \
   --lora m1c_best.dorylora \
-  --cart-dir ./cartridges \
+  --draft dory_draft_v1.dorydraft \
+  --cart-dir ./cassettes \
+  --host 0.0.0.0 \
   --port 8099
 ```
+
+Mount switching works cleanly from any OpenAI client via `GET /v1/models` and the standard `"model"` field (or explicit `"cartridge"` / `"session"` / `"deslop"` fields; conflicting or empty selectors and duplicate JSON keys return `400 Bad Request`):
+- `"model": "Marlin-4B-Dory"` — bare base model (Hard Bypass, `adapter=false`)
+- `"model": "dory:deslop"` — anti-slop filter
+- `"model": "cart:<name>"` — mounts `<cart-dir>/<name>.dorycart` (0-KV fact cassette, `adapter=true` default, **`~1.8 ms`** warm)
+- `"model": "session:<name>"` — mounts `<cart-dir>/<name>.dorysession` (NoPE KV voice/document prefill, `adapter=false` default, **`~3.2 ms`** warm)
+
+Mint mounts over HTTP with `POST /v1/cartridge/encode`, `POST /v1/cartridge/update`, and `POST /v1/session/save` (up to `512 MiB` over HTTP; CLI supports up to `8 GiB`).
 
 ---
 

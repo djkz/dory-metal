@@ -34,24 +34,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Validate a safe HTTP cartridge identifier (`[A-Za-z0-9_-]{1,64}`) and resolve inside `cart_dir`
-/// without allowing path traversal or symlink escape.
-pub fn resolve_safe_cart_path(cart_dir: &Path, name: &str) -> Result<PathBuf, String> {
+/// Validate a safe HTTP mount identifier (`[A-Za-z0-9_-]{1,64}`) and resolve `<name>.<ext>`
+/// inside `dir` without allowing path traversal or symlink escape.
+fn resolve_safe_named_path(dir: &Path, name: &str, ext: &str) -> Result<PathBuf, String> {
     if name.is_empty() || name.len() > 64 {
-        return Err("cartridge name must be 1..=64 chars ([A-Za-z0-9_-])".into());
+        return Err("mount name must be 1..=64 chars ([A-Za-z0-9_-])".into());
     }
     if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err("cartridge name may contain only [A-Za-z0-9_-]".into());
+        return Err("mount name may contain only [A-Za-z0-9_-]".into());
     }
-    fs::create_dir_all(cart_dir).map_err(|e| format!("failed to prepare cart_dir: {e}"))?;
-    let canon_dir = fs::canonicalize(cart_dir).map_err(|e| format!("invalid cart_dir: {e}"))?;
-    let candidate = canon_dir.join(format!("{name}.dorycart"));
+    fs::create_dir_all(dir).map_err(|e| format!("failed to prepare mount dir: {e}"))?;
+    let canon_dir = fs::canonicalize(dir).map_err(|e| format!("invalid mount dir: {e}"))?;
+    let candidate = canon_dir.join(format!("{name}.{ext}"));
     if let Ok(meta) = fs::symlink_metadata(&candidate) {
         if meta.file_type().is_symlink() {
-            return Err("refusing to follow symlink cartridge path".into());
+            return Err("refusing to follow symlink mount path".into());
         }
     }
     Ok(candidate)
+}
+
+/// Validate a safe HTTP cartridge identifier (`[A-Za-z0-9_-]{1,64}`) and resolve inside `cart_dir`.
+pub fn resolve_safe_cart_path(cart_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    resolve_safe_named_path(cart_dir, name, "dorycart")
+}
+
+/// Validate a safe HTTP session identifier (`[A-Za-z0-9_-]{1,64}`) and resolve inside `cart_dir`.
+pub fn resolve_safe_session_path(cart_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    resolve_safe_named_path(cart_dir, name, "dorysession")
 }
 
 pub const CART_MAGIC: [u8; 8] = *b"DORYCT01";
@@ -272,6 +282,10 @@ impl DoryCartridge {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
+        Self::load_from_file(f)
+    }
+
+    pub fn load_from_file(f: fs::File) -> std::io::Result<Self> {
         let md = f.metadata()?;
         if !md.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cartridge path is not a regular file"));
@@ -432,6 +446,10 @@ impl DoryLora {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
+        Self::load_from_file(f)
+    }
+
+    pub fn load_from_file(f: fs::File) -> std::io::Result<Self> {
         let md = f.metadata()?;
         if !md.is_file() || md.len() > LORA_MAX_FILE_BYTES {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid or oversized lora file"));
@@ -553,6 +571,27 @@ pub const SESS_HEADER_BYTES: usize = 256;
 pub const SESS_TRAILER_BYTES: usize = 32;
 pub const SESS_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB (>200K tokens)
 
+pub fn estimate_session_file_bytes(num_loops: usize, pos: usize) -> Option<u64> {
+    if !(1..=4).contains(&num_loops) {
+        return None;
+    }
+    let n_gdp = 12u64.checked_add(11u64.checked_mul(num_loops as u64)?)?;
+    let n_attn = 3u64.checked_add(3u64.checked_mul(num_loops as u64)?)?;
+    let ssm_bytes = n_gdp.checked_mul(96 * 32 * 64 * 4)?;
+    let conv_bytes = n_gdp.checked_mul(3 * 11264 * 4)?;
+    let kv_bytes = n_attn
+        .checked_mul(2)?
+        .checked_mul(pos as u64)?
+        .checked_mul(1024 * 2)?;
+    (SESS_HEADER_BYTES as u64)
+        .checked_add(n_gdp.checked_mul(4)?)?
+        .checked_add(n_attn.checked_mul(4)?)?
+        .checked_add(ssm_bytes)?
+        .checked_add(conv_bytes)?
+        .checked_add(kv_bytes)?
+        .checked_add(SESS_TRAILER_BYTES as u64)
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionMeta {
     pub num_loops: u32,
@@ -600,13 +639,7 @@ impl DorySession {
         if self.gdp_ssm.len() != ssm_elems || self.gdp_conv.len() != conv_elems || self.kv_f16.len() != kv_elems {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "session payload length mismatch"));
         }
-        let total_bytes = (SESS_HEADER_BYTES as u64)
-            .checked_add((exp_gdp as u64) * 4)
-            .and_then(|v| v.checked_add((exp_attn as u64) * 4))
-            .and_then(|v| v.checked_add((ssm_elems as u64) * 4))
-            .and_then(|v| v.checked_add((conv_elems as u64) * 4))
-            .and_then(|v| v.checked_add((kv_elems as u64) * 2))
-            .and_then(|v| v.checked_add(SESS_TRAILER_BYTES as u64))
+        let total_bytes = estimate_session_file_bytes(self.meta.num_loops as usize, pos)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "session size overflow"))?;
         if total_bytes > SESS_MAX_FILE_BYTES {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "session exceeds 8 GiB limit"));
@@ -687,6 +720,10 @@ impl DorySession {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
+        Self::load_from_file(f)
+    }
+
+    pub fn load_from_file(f: fs::File) -> std::io::Result<Self> {
         let md = f.metadata()?;
         if !md.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "session path is not a regular file"));
@@ -756,13 +793,7 @@ impl DorySession {
             .and_then(|v| v.checked_mul(pos as usize))
             .and_then(|v| v.checked_mul(1024))
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "kv_elems overflow"))?;
-        let expected_len = (SESS_HEADER_BYTES as u64)
-            .checked_add((n_gdp as u64) * 4)
-            .and_then(|v| v.checked_add((n_attn as u64) * 4))
-            .and_then(|v| v.checked_add((ssm_elems as u64) * 4))
-            .and_then(|v| v.checked_add((conv_elems as u64) * 4))
-            .and_then(|v| v.checked_add((kv_elems as u64) * 2))
-            .and_then(|v| v.checked_add(SESS_TRAILER_BYTES as u64))
+        let expected_len = estimate_session_file_bytes(num_loops as usize, pos as usize)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "session expected_len overflow"))?;
         if expected_len > SESS_MAX_FILE_BYTES || file_len != expected_len {
             return Err(std::io::Error::new(

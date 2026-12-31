@@ -76,8 +76,16 @@ impl JVal {
 }
 
 pub fn parse_json_checked(src: &[u8]) -> Result<JVal, String> {
+    parse_json_impl(src, false)
+}
+
+pub fn parse_json_checked_strict(src: &[u8]) -> Result<JVal, String> {
+    parse_json_impl(src, true)
+}
+
+fn parse_json_impl(src: &[u8], reject_dup_keys: bool) -> Result<JVal, String> {
     const MAX_DEPTH: usize = 64;
-    struct P<'a> { b: &'a [u8], i: usize }
+    struct P<'a> { b: &'a [u8], i: usize, reject_dup_keys: bool }
     impl<'a> P<'a> {
         fn ws(&mut self) {
             while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
@@ -165,6 +173,9 @@ pub fn parse_json_checked(src: &[u8]) -> Result<JVal, String> {
                         if self.peek()? != b':' { return Err("expected ':'".into()); }
                         self.i += 1;
                         let v = self.val(depth + 1)?;
+                        if self.reject_dup_keys && m.contains_key(&k) {
+                            return Err(format!("duplicate JSON key '{k}'"));
+                        }
                         m.insert(k, v);
                         self.ws();
                         match self.peek()? {
@@ -219,7 +230,7 @@ pub fn parse_json_checked(src: &[u8]) -> Result<JVal, String> {
             }
         }
     }
-    let mut p = P { b: src, i: 0 };
+    let mut p = P { b: src, i: 0, reject_dup_keys };
     let v = p.val(0)?;
     p.ws();
     if p.i != p.b.len() {
