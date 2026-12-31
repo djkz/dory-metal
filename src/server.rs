@@ -19,7 +19,27 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static REQ_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let seq = REQ_SEED_SEQ.fetch_add(1, Ordering::Relaxed);
+    nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn append_chat_msg(out: &mut Vec<u32>, tok: &Tokenizer, role: &str, content: &str) {
+    out.extend_from_slice(&tok.encode("<|im_start|>", true));
+    out.extend_from_slice(&tok.encode(role, false));
+    out.extend_from_slice(&tok.encode("\n", false));
+    out.extend_from_slice(&tok.encode(content, false));
+    out.extend_from_slice(&tok.encode("<|im_end|>\n", true));
+}
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -888,8 +908,10 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
             let prompt_ids = if raw_mode {
                 tok.encode(text, true)
             } else {
-                let s = format!("<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think></think>Stored.<|im_end|>\n");
-                tok.encode(&s, true)
+                let mut ids = Vec::new();
+                append_chat_msg(&mut ids, tok, "user", text);
+                ids.extend_from_slice(&tok.encode("<|im_start|>assistant\n<think></think>Stored.<|im_end|>\n", true));
+                ids
             };
             let t0 = Instant::now();
             if let Err(e) = eng.try_forward(&prompt_ids, num_loops, false) {
@@ -1019,8 +1041,17 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
                     None => { send_err(&mut stream, "400 Bad Request", "spec_lookup must be boolean"); continue; }
                 },
             };
+            let req_seed = match j.get("seed") {
+                None | Some(JVal::Null) => next_request_seed(),
+                Some(v) => match v.opt_u64() {
+                    Some(s) => s,
+                    None => { send_err(&mut stream, "400 Bad Request", "seed must be non-negative integer"); continue; }
+                },
+            };
 
             // Validate and tokenize prompt BEFORE touching mount cache or GPU state!
+            // User/assistant message content is encoded with parse_special=false so literal
+            // strings like "<think>" or "<|im_end|>" in prompts are never eaten as control tokens.
             let prompt_ids = if let Some(rp) = j.get("raw_prompt").and_then(|v| v.opt_str()).filter(|s| !s.is_empty()) {
                 tok.encode(rp, true)
             } else {
@@ -1028,25 +1059,32 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
                     send_err(&mut stream, "400 Bad Request", "array field 'messages' or string 'raw_prompt' required");
                     continue;
                 };
-                let mut chat = String::new();
+                let mut parsed_msgs: Vec<(&str, &str)> = Vec::with_capacity(msgs.len());
                 let mut has_sys = false;
                 let mut bad_msg = false;
                 for msg in msgs {
                     let Some(role) = msg.get("role").and_then(|v| v.opt_str()) else { bad_msg = true; break; };
                     let Some(content) = msg.get("content").and_then(|v| v.opt_str()) else { bad_msg = true; break; };
                     if role == "system" { has_sys = true; }
-                    chat.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+                    parsed_msgs.push((role, content));
                 }
-                if bad_msg || msgs.is_empty() {
+                if bad_msg || parsed_msgs.is_empty() {
                     send_err(&mut stream, "400 Bad Request", "each message must have string 'role' and 'content'");
                     continue;
                 }
+                let mut ids = Vec::new();
                 if !has_sys && matches!(route, Route::Bare | Route::Deslop) {
                     let sys = if deslop { DESLOP_SYSTEM } else { "You are a helpful assistant." };
-                    chat = format!("<|im_start|>system\n{sys}<|im_end|>\n{chat}");
+                    append_chat_msg(&mut ids, tok, "system", sys);
                 }
-                chat.push_str(if thinking { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think></think>" });
-                tok.encode(&chat, true)
+                for (role, content) in parsed_msgs {
+                    append_chat_msg(&mut ids, tok, role, content);
+                }
+                ids.extend_from_slice(&tok.encode(
+                    if thinking { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think></think>" },
+                    true,
+                ));
+                ids
             };
 
             eng.set_lora_enabled(adapter);
@@ -1090,7 +1128,7 @@ pub fn serve(eng: &mut DoryEngine, tok: &Tokenizer, host: &str, port: u16, defau
                 try_generate_tokens_lookup_spec(eng, tok, &prompt_ids, num_loops, max_tokens, 15, false)
                     .map(|(g, p, d, _)| (g, p, d))
             } else {
-                try_generate_tokens(eng, tok, &prompt_ids, num_loops, max_tokens, temp, top_k, top_p, min_p, 42, false)
+                try_generate_tokens(eng, tok, &prompt_ids, num_loops, max_tokens, temp, top_k, top_p, min_p, req_seed, false)
             };
             match gen_res {
                 Ok((gen_ids, pre_s, dec_s)) => {
